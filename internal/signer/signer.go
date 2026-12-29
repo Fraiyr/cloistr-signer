@@ -988,6 +988,11 @@ func (s *Signer) handlePendingApproval(ctx context.Context, targetPubkey, privat
 }
 
 func (s *Signer) isMethodAllowed(perm *storage.Permission, method string) bool {
+	// "disconnect" is a sign-out courtesy that changes nothing here and reveals
+	// nothing, so every grant may send it (it is answered "ack").
+	if method == "disconnect" {
+		return true
+	}
 	for _, m := range perm.Methods {
 		if m == method || m == "*" || m == "all" {
 			return true
@@ -1145,6 +1150,9 @@ func (s *Signer) handleRequest(ctx context.Context, targetPubkey, privateKey, cl
 	switch req.Method {
 	case "connect":
 		return s.handleConnect(ctx, targetPubkey, clientPubkey, req.Params, perm)
+	case "disconnect":
+		// NIP-46 clients send this on sign-out; nothing to do, answer it.
+		return "ack", nil
 	case "ping":
 		return "pong", nil
 	case "get_public_key":
@@ -2448,7 +2456,6 @@ func (s *Signer) SendNostrConnectResponse(ctx context.Context, signerPubkey, cli
 		"relay", relayURL, // as the client requested it
 		"dialed_relay", s.relayClient.DialURL(relayURL),
 		"event_id", event.ID,
-		"response_json", string(data),
 		"signer_pubkey", signerPubkey,
 	)
 }
@@ -2762,8 +2769,14 @@ func (s *Signer) waitForAuthorization(ctx context.Context, reqCtx *pendingReques
 		case result := <-reqCtx.resultChan:
 			return result.approved, result.perm, nil
 		case <-pollTicker.C:
+			// Only a grant saved since the request began ("remember" on
+			// another replica) answers it. A grant that already existed is
+			// why the request is waiting, never its answer.
+			if reqCtx.perm != nil {
+				continue
+			}
 			perm, err := s.storage.GetPermission(ctx, reqCtx.targetPubkey, reqCtx.clientPubkey)
-			if err == nil {
+			if err == nil && s.isMethodAllowed(perm, reqCtx.request.Method) && !s.shouldRequireApproval(ctx, reqCtx.targetPubkey, perm) {
 				slog.Info("cross-replica approval detected via DB poll",
 					"request_id", requestID,
 					"client", shorten.ID(reqCtx.clientPubkey),

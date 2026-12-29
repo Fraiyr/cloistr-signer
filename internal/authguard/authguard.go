@@ -186,6 +186,11 @@ func (g *Guard) BeginSettings(r *http.Request, userID string) (*Attempt, Setting
 		slog.Warn("account settings check refused: no attempt limiter configured")
 		return nil, SettingsUnavailable
 	}
+	if !ratelimit.Shared(g.Limiter) {
+		// A per-replica count multiplies the budget by the number of pods.
+		slog.Error("account settings check refused: attempt limiter is per replica, not shared (set CACHE_URL)")
+		return nil, SettingsUnavailable
+	}
 	ctx := r.Context()
 	window := time.Duration(g.Cfg.Auth.AttemptWindowMinutes) * time.Minute
 	if window <= 0 {

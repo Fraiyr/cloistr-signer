@@ -251,6 +251,9 @@ func main() {
 		slog.Warn("recovery rate limiter: using memory backend (per-replica; accurate only with a single replica)")
 		recoveryLimiter = ratelimit.NewMemory()
 	}
+	if !ratelimit.Shared(recoveryLimiter) {
+		slog.Error("ATTEMPT LIMITS ARE PER REPLICA: no shared limiter store; password change and MFA settings checks will be REFUSED until CACHE_URL points at a reachable store")
+	}
 	apiHandler.SetLimiter(recoveryLimiter)
 
 	// IP hasher for per-IP rate limiting. Created unconditionally — it is cheap
