@@ -2762,8 +2762,14 @@ func (s *Signer) waitForAuthorization(ctx context.Context, reqCtx *pendingReques
 		case result := <-reqCtx.resultChan:
 			return result.approved, result.perm, nil
 		case <-pollTicker.C:
+			// Only a grant saved since the request began ("remember" on
+			// another replica) answers it. A grant that already existed is
+			// why the request is waiting, never its answer.
+			if reqCtx.perm != nil {
+				continue
+			}
 			perm, err := s.storage.GetPermission(ctx, reqCtx.targetPubkey, reqCtx.clientPubkey)
-			if err == nil {
+			if err == nil && s.isMethodAllowed(perm, reqCtx.request.Method) && !s.shouldRequireApproval(ctx, reqCtx.targetPubkey, perm) {
 				slog.Info("cross-replica approval detected via DB poll",
 					"request_id", requestID,
 					"client", shorten.ID(reqCtx.clientPubkey),
