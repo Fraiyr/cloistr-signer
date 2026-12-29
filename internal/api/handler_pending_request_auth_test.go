@@ -276,8 +276,41 @@ func TestPendingRequestEndpoints_OwnerStillWorks(t *testing.T) {
 		}
 	})
 
-	t.Run("approve mints the scoped permission", func(t *testing.T) {
+	t.Run("approve of a request nothing waits on is refused and mints nothing", func(t *testing.T) {
 		h, ownedReqID, _ := pendingRequestFixture(t)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/requests/"+ownedReqID+"/approve", approveBody(t))
+		addAuthHeader(t, h, req)
+		rr := httptest.NewRecorder()
+
+		h.handleApproveRequest(rr, req, ownedReqID)
+
+		if rr.Code != http.StatusGone {
+			t.Fatalf("approve with no waiting request: status = %d, want %d (body %q)", rr.Code, http.StatusGone, rr.Body.String())
+		}
+		if perm, err := h.storage.GetPermission(context.Background(), ownerKeyPubkey, clientPubkey); err == nil {
+			t.Fatalf("approve with no waiting request minted a permission: %+v", perm)
+		}
+	})
+
+	t.Run("approve mints the scoped permission", func(t *testing.T) {
+		h, _, _ := pendingRequestFixture(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// A request really waiting on this replica, not just a row.
+		out := h.signer.WaitForApprovalForTest(ctx, ownerKeyPubkey, clientPubkey, "nip44_decrypt", time.Minute)
+		var ownedReqID string
+		for deadline := time.Now().Add(2 * time.Second); ownedReqID == "" && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			reqs, _ := h.storage.ListPendingRequests(ctx, ownerKeyPubkey)
+			for _, r := range reqs {
+				if r.ID != "req-owned" {
+					ownedReqID = r.ID
+				}
+			}
+		}
+		if ownedReqID == "" {
+			t.Fatal("request never started waiting")
+		}
 
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/requests/"+ownedReqID+"/approve", approveBody(t))
 		addAuthHeader(t, h, req)
@@ -304,6 +337,9 @@ func TestPendingRequestEndpoints_OwnerStillWorks(t *testing.T) {
 		}
 		if !hasDecrypt {
 			t.Errorf("permission methods = %v, want nip44_decrypt", perm.Methods)
+		}
+		if o := <-out; !o.Approved {
+			t.Errorf("waiting request outcome = %+v, want approved", o)
 		}
 	})
 }
