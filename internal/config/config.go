@@ -39,6 +39,9 @@ type Config struct {
 	// other signers (DISTRIBUTED_FROST_ENABLED). Off by default.
 	DistributedFrost bool `yaml:"distributed_frost"`
 	ForwardPort   string `yaml:"forward_port"` // SIGNER_FORWARD_PORT, pod-to-pod listener (default 7778)
+	// CallerLog logs each connecting address and first path segment once an
+	// hour (SIGNER_CALLER_LOG=true), to map the signer's callers. Default off.
+	CallerLog bool `yaml:"-"`
 	// OpenFrostMigrateB keeps the retired frost-migrate-b routes open
 	// (SIGNER_OPEN_FROST_MIGRATE_B=true; staging only). Default closed.
 	OpenFrostMigrateB bool `yaml:"-"`
@@ -440,6 +443,7 @@ func Load() (*Config, error) {
 		cfg.DistributedFrost = enabled
 	}
 	cfg.ForwardPort = getEnv("SIGNER_FORWARD_PORT", "7778")
+	cfg.CallerLog = os.Getenv("SIGNER_CALLER_LOG") == "true"
 	cfg.OpenFrostMigrateB = os.Getenv("SIGNER_OPEN_FROST_MIGRATE_B") == "true"
 	cfg.ShutdownDrainSeconds = getEnvInt("SHUTDOWN_DRAIN_SECONDS", 10)
 	cfg.PodIP = os.Getenv("POD_IP")
