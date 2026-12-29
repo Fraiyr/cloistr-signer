@@ -18,6 +18,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/admin"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/api"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/audit"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/callerlog"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/claim"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
@@ -309,6 +310,8 @@ func main() {
 	// recording. NIP-05 sets its own Access-Control-Allow-Origin: * and is not
 	// affected because CORSMiddleware only activates on /api/v1/* paths.
 	handler := api.CORSMiddleware(cfg)(metrics.Middleware(mux))
+	// Off by default: maps who connects to the public port (SIGNER_CALLER_LOG).
+	handler = callerlog.Middleware(cfg.CallerLog)(handler)
 
 	server := &http.Server{
 		Addr:         cfg.Server.Address,
