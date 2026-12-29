@@ -13,6 +13,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
@@ -984,6 +985,9 @@ func TestHandleUserMe_NoAuth(t *testing.T) {
 // changePwUser creates a user with password "oldpassword" and returns a valid token.
 func changePwUser(t *testing.T, h *Handler, store *storage.MemoryStorage) (*storage.User, string) {
 	t.Helper()
+	// Password change applies the settings attempt limit, which refuses with no
+	// limiter configured (production always has one).
+	h.SetLimiter(ratelimit.NewMemory())
 	ctx := context.Background()
 	hash, _ := auth.HashPassword("oldpassword", auth.TestingBcryptCost)
 	user := &storage.User{

@@ -2821,8 +2821,16 @@ func (h *Handler) handleUserChangePassword(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// The shared settings attempt limit, checked before the password.
+	attempt := h.settingsAttempt(w, r, user.ID)
+	if attempt == nil {
+		return
+	}
+	defer attempt.End(r.Context())
+
 	// Verify the current password before allowing a change.
 	if !auth.VerifyPassword(req.CurrentPassword, user.PasswordHash) {
+		attempt.Wrong()
 		h.errorResponse(w, http.StatusUnauthorized, "current password is incorrect")
 		return
 	}
@@ -3119,8 +3127,16 @@ func (h *Handler) handleMFAVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The shared settings attempt limit, checked before the code.
+	attempt := h.settingsAttempt(w, r, user.ID)
+	if attempt == nil {
+		return
+	}
+	defer attempt.End(r.Context())
+
 	// Validate the code
 	if !auth.ValidateMFACode(user.MFASecret, req.Code) {
+		attempt.Wrong()
 		h.errorResponse(w, http.StatusUnauthorized, "invalid MFA code")
 		return
 	}
@@ -3166,8 +3182,16 @@ func (h *Handler) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The shared settings attempt limit, checked before the code.
+	attempt := h.settingsAttempt(w, r, user.ID)
+	if attempt == nil {
+		return
+	}
+	defer attempt.End(r.Context())
+
 	// Require current MFA code to disable
 	if !auth.ValidateMFACode(user.MFASecret, req.Code) {
+		attempt.Wrong()
 		h.errorResponse(w, http.StatusUnauthorized, "invalid MFA code")
 		return
 	}
