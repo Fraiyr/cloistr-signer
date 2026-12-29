@@ -988,6 +988,11 @@ func (s *Signer) handlePendingApproval(ctx context.Context, targetPubkey, privat
 }
 
 func (s *Signer) isMethodAllowed(perm *storage.Permission, method string) bool {
+	// "disconnect" is a sign-out courtesy that changes nothing here and reveals
+	// nothing, so every grant may send it (it is answered "ack").
+	if method == "disconnect" {
+		return true
+	}
 	for _, m := range perm.Methods {
 		if m == method || m == "*" || m == "all" {
 			return true
@@ -1145,6 +1150,9 @@ func (s *Signer) handleRequest(ctx context.Context, targetPubkey, privateKey, cl
 	switch req.Method {
 	case "connect":
 		return s.handleConnect(ctx, targetPubkey, clientPubkey, req.Params, perm)
+	case "disconnect":
+		// NIP-46 clients send this on sign-out; nothing to do, answer it.
+		return "ack", nil
 	case "ping":
 		return "pong", nil
 	case "get_public_key":
