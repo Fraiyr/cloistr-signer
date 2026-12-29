@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/authguard"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
@@ -24,6 +25,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/relayaddr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -211,9 +213,10 @@ type StatusProvider interface {
 }
 
 // RequestHandler handles pending request approvals
+// Both return nil only when the waiting request took the decision.
 type RequestHandler interface {
-	ApproveRequest(requestID string, pendingReq *storage.PendingRequest)
-	DenyRequest(requestID string, pendingReq *storage.PendingRequest)
+	ApproveRequest(requestID string, pendingReq *storage.PendingRequest) error
+	DenyRequest(requestID string, pendingReq *storage.PendingRequest) error
 }
 
 // Handler serves web UI pages
@@ -1146,6 +1149,13 @@ func (h *Handler) handleAPIApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Deliver first: a decision counts once, so an approval that arrives
+	// after a denial (or the timeout) is refused and saves nothing.
+	if err := h.reqHandler.ApproveRequest(req.RequestID, pendingReq); err != nil {
+		h.decisionFailed(w, r, req.RequestID, err)
+		return
+	}
+
 	// If remember, create a persistent permission
 	if req.Remember {
 		perm := &storage.Permission{
@@ -1154,25 +1164,15 @@ func (h *Handler) handleAPIApprove(w http.ResponseWriter, r *http.Request) {
 			Methods:      []string{pendingReq.Method, "connect"},
 			AllowedKinds: req.AllowedKinds,
 		}
-		h.storage.SetPermission(r.Context(), perm)
-
-		if len(req.AllowedKinds) > 0 {
-			slog.Info("request approved via web with kind restriction",
-				"id", req.RequestID,
-				"method", pendingReq.Method,
-				"allowed_kinds", req.AllowedKinds)
-		} else {
-			slog.Info("request approved via web with full access",
-				"id", req.RequestID,
-				"method", pendingReq.Method)
+		if err := h.storage.SetPermission(r.Context(), perm); err != nil {
+			slog.Error("approved once, but saving the grant failed", "id", req.RequestID, "error", err)
+			h.jsonError(w, http.StatusInternalServerError, "Approved this time, but could not remember it for next time")
+			return
 		}
+		slog.Info("request approved via web and remembered", "id", req.RequestID, "method", pendingReq.Method, "allowed_kinds", req.AllowedKinds)
 	} else {
 		slog.Info("request approved via web (one-time)", "id", req.RequestID, "method", pendingReq.Method)
 	}
-
-	// Delete and notify signer
-	h.storage.DeletePendingRequest(r.Context(), req.RequestID)
-	h.reqHandler.ApproveRequest(req.RequestID, pendingReq)
 
 	h.jsonResponse(w, http.StatusOK, map[string]interface{}{
 		"success": true,
@@ -1206,8 +1206,10 @@ func (h *Handler) handleAPIDeny(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.storage.DeletePendingRequest(r.Context(), req.RequestID)
-	h.reqHandler.DenyRequest(req.RequestID, pendingReq)
+	if err := h.reqHandler.DenyRequest(req.RequestID, pendingReq); err != nil {
+		h.decisionFailed(w, r, req.RequestID, err)
+		return
+	}
 
 	slog.Info("request denied via web", "id", req.RequestID, "method", pendingReq.Method)
 
@@ -1215,6 +1217,20 @@ func (h *Handler) handleAPIDeny(w http.ResponseWriter, r *http.Request) {
 		"success": true,
 		"message": "Request denied",
 	})
+}
+
+// decisionFailed answers an approve or deny that did not land. A request
+// that no longer waits anywhere loses its row too.
+func (h *Handler) decisionFailed(w http.ResponseWriter, r *http.Request, requestID string, err error) {
+	switch {
+	case errors.Is(err, signer.ErrRequestAlreadyDecided):
+		h.jsonError(w, http.StatusConflict, "This request was already answered")
+	case errors.Is(err, signer.ErrRequestNotHere):
+		_ = h.storage.DeletePendingRequest(r.Context(), requestID)
+		h.jsonError(w, http.StatusGone, "This request is no longer waiting")
+	default:
+		h.jsonError(w, http.StatusServiceUnavailable, "Could not deliver your answer; try again")
+	}
 }
 
 // Helper methods

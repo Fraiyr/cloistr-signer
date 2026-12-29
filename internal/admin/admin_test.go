@@ -44,12 +44,14 @@ func newMockRequestHandler() *mockRequestHandler {
 	}
 }
 
-func (m *mockRequestHandler) ApproveRequest(requestID string, pendingReq *storage.PendingRequest) {
+func (m *mockRequestHandler) ApproveRequest(requestID string, pendingReq *storage.PendingRequest) error {
 	m.approvedRequests = append(m.approvedRequests, requestID)
+	return nil
 }
 
-func (m *mockRequestHandler) DenyRequest(requestID string, pendingReq *storage.PendingRequest) {
+func (m *mockRequestHandler) DenyRequest(requestID string, pendingReq *storage.PendingRequest) error {
 	m.deniedRequests = append(m.deniedRequests, requestID)
+	return nil
 }
 
 func (m *mockRequestHandler) GetStatus() map[string]interface{} {

@@ -276,7 +276,7 @@ func main() {
 	}
 
 	// Initialize Web UI
-	webHandler, err := web.New(cfg, store, nip46Signer, nip46Signer, discoveryClient)
+	webHandler, err := web.New(cfg, store, nip46Signer, apiHandler.DecisionRouter(), discoveryClient)
 	if err != nil {
 		slog.Error("failed to initialize web handler", "error", err)
 		os.Exit(1)
@@ -356,7 +356,7 @@ func main() {
 	go apiHandler.RunStaySignedIn(ctx)
 
 	// Initialize admin handler for DM-based management
-	adminHandler := admin.New(cfg, store, relayClient, relayPrefsClient, nip46Signer, nip46Signer)
+	adminHandler := admin.New(cfg, store, relayClient, relayPrefsClient, nip46Signer, apiHandler.DecisionRouter())
 	adminHandler.SetEncryptor(encryptor)
 
 	// Set the admin communication key using signer identity
@@ -498,6 +498,9 @@ func main() {
 			slog.Error("cross-replica forwarding disabled", "error", err)
 		} else {
 			keyLocations = reg
+			// Pending requests record this address, so Approve or Deny
+			// made on another replica is forwarded here.
+			nip46Signer.SetHolderAddr(self)
 			refreshCtx, stopRefresh := context.WithCancel(ctx)
 			stopKeyLocationRefresh = stopRefresh
 			go reg.Run(refreshCtx, nip46Signer.LoadedKeyPubkeys)

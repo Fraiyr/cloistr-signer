@@ -70,6 +70,9 @@ func (d *DecisionRouter) ApproveRequest(requestID string, pendingReq *storage.Pe
 	return d.h.deliverDecision(context.Background(), requestID, pendingReq, true)
 }
 
+// GetStatus passes through to the signer (the admin DM handler needs it).
+func (d *DecisionRouter) GetStatus() map[string]interface{} { return d.h.signer.GetStatus() }
+
 // DenyRequest delivers a denial. See Handler.deliverDecision.
 func (d *DecisionRouter) DenyRequest(requestID string, pendingReq *storage.PendingRequest) error {
 	return d.h.deliverDecision(context.Background(), requestID, pendingReq, false)

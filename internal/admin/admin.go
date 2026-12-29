@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	relay "git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -30,8 +32,9 @@ type KeyCreator interface {
 
 // RequestHandler is an interface for handling pending requests
 type RequestHandler interface {
-	ApproveRequest(requestID string, pendingReq *storage.PendingRequest)
-	DenyRequest(requestID string, pendingReq *storage.PendingRequest)
+	// Both return nil only when the waiting request took the decision.
+	ApproveRequest(requestID string, pendingReq *storage.PendingRequest) error
+	DenyRequest(requestID string, pendingReq *storage.PendingRequest) error
 	GetStatus() map[string]interface{}
 }
 
@@ -514,6 +517,19 @@ func (h *Handler) cmdListPending(ctx context.Context) string {
 	return sb.String()
 }
 
+// decisionFailed is the reply to an approve or deny that did not land.
+func (h *Handler) decisionFailed(ctx context.Context, requestID string, err error) string {
+	switch {
+	case errors.Is(err, signer.ErrRequestAlreadyDecided):
+		return fmt.Sprintf("Request already answered: %s", requestID)
+	case errors.Is(err, signer.ErrRequestNotHere):
+		_ = h.storage.DeletePendingRequest(ctx, requestID)
+		return fmt.Sprintf("Request no longer waiting: %s", requestID)
+	default:
+		return fmt.Sprintf("Could not deliver your answer to %s; try again", requestID)
+	}
+}
+
 func (h *Handler) cmdApprove(ctx context.Context, requestID string) string {
 	req, err := h.storage.GetPendingRequest(ctx, requestID)
 	if err != nil {
@@ -523,11 +539,9 @@ func (h *Handler) cmdApprove(ctx context.Context, requestID string) string {
 		return fmt.Sprintf("Error: %v", err)
 	}
 
-	// Delete from storage
-	_ = h.storage.DeletePendingRequest(ctx, requestID)
-
-	// Notify the signer to process approval
-	h.reqHandler.ApproveRequest(requestID, req)
+	if err := h.reqHandler.ApproveRequest(requestID, req); err != nil {
+		return h.decisionFailed(ctx, requestID, err)
+	}
 
 	slog.Info("admin approved request", "id", requestID, "method", req.Method)
 
@@ -547,11 +561,9 @@ func (h *Handler) cmdDeny(ctx context.Context, requestID string) string {
 		return fmt.Sprintf("Error: %v", err)
 	}
 
-	// Delete from storage
-	_ = h.storage.DeletePendingRequest(ctx, requestID)
-
-	// Notify the signer to deny
-	h.reqHandler.DenyRequest(requestID, req)
+	if err := h.reqHandler.DenyRequest(requestID, req); err != nil {
+		return h.decisionFailed(ctx, requestID, err)
+	}
 
 	slog.Info("admin denied request", "id", requestID, "method", req.Method)
 

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -130,7 +131,7 @@ type Signer struct {
 	frostKeys              map[string]string                 // pubkey -> frost key ID (for FROST keys)
 	pendingCtx             map[string]*pendingRequestContext // requestID -> context
 	pendingCtxLock         sync.RWMutex
-	holderAddr             string               // this replica's forward address, recorded on its pending requests (SetHolderAddr)
+	holderAddr             atomic.Value         // string: this replica's forward address, recorded on its pending requests (SetHolderAddr)
 	seenEvents             map[string]time.Time // event ID -> first seen time (per-replica dedup across relays)
 	seenEventsLock         sync.RWMutex
 	claimer                *claim.Claimer  // cross-replica request-claim coordination (nil = disabled/single-replica)
@@ -2671,8 +2672,13 @@ POST /api/v1/requests/{id}/deny`,
 
 // SetHolderAddr records this replica's forward address. Pending requests
 // carry it, so a decision made on another replica can be sent here. Call
-// before Start.
-func (s *Signer) SetHolderAddr(addr string) { s.holderAddr = addr }
+// once forwarding is set up; requests that began before then carry none.
+func (s *Signer) SetHolderAddr(addr string) { s.holderAddr.Store(addr) }
+
+func (s *Signer) holder() string {
+	addr, _ := s.holderAddr.Load().(string)
+	return addr
+}
 
 // ApproveRequest delivers a one-time approval to a request waiting on this
 // replica. It returns nil only when the waiting request took the decision;
@@ -2744,7 +2750,7 @@ func (s *Signer) waitForAuthorization(ctx context.Context, reqCtx *pendingReques
 		Method:       reqCtx.request.Method,
 		Params:       make(map[string]interface{}),
 		EventKind:    eventKind,
-		HolderAddr:   s.holderAddr,
+		HolderAddr:   s.holder(),
 		ExpiresAt:    time.Now().Add(timeout),
 		CreatedAt:    time.Now(),
 	}
@@ -2784,7 +2790,7 @@ func (s *Signer) waitForAuthorization(ctx context.Context, reqCtx *pendingReques
 	// is the reason this request is waiting (ask every time), never its
 	// answer.
 	var pollC <-chan time.Time
-	if reqCtx.perm == nil && s.holderAddr == "" {
+	if reqCtx.perm == nil && pendingReq.HolderAddr == "" {
 		pollTicker := time.NewTicker(2 * time.Second)
 		defer pollTicker.Stop()
 		pollC = pollTicker.C

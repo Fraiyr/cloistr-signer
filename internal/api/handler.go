@@ -1844,7 +1844,9 @@ func (h *Handler) handleApproveRequest(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 
-	// If remember is true, create a persistent permission
+	// If remember is true, prepare a persistent permission (saved only once
+	// the decision lands)
+	var rememberPerm *storage.Permission
 	if input.Remember {
 		methods := input.Methods
 		if len(methods) == 0 {
@@ -1880,20 +1882,22 @@ func (h *Handler) handleApproveRequest(w http.ResponseWriter, r *http.Request, r
 			AllowedKinds: input.AllowedKinds,
 			ExpiresAt:    input.ExpiresAt,
 		}
+		rememberPerm = perm
+	}
 
-		if err := h.storage.SetPermission(r.Context(), perm); err != nil {
-			h.setPermissionFailed(w, perm.KeyID, perm.UserPubkey, err)
+	// Deliver the decision first, to whichever replica holds the request. A
+	// decision counts once: an approval that arrives after a denial or the
+	// timeout is refused, and then nothing is remembered either.
+	if err := h.deliverDecision(r.Context(), requestID, pendingReq, true); err != nil {
+		h.decisionFailed(w, r, requestID, err)
+		return
+	}
+	if rememberPerm != nil {
+		if err := h.storage.SetPermission(r.Context(), rememberPerm); err != nil {
+			h.setPermissionFailed(w, rememberPerm.KeyID, rememberPerm.UserPubkey, err)
 			return
 		}
 	}
-
-	// Delete the pending request
-	if err := h.storage.DeletePendingRequest(r.Context(), requestID); err != nil {
-		slog.Warn("failed to delete pending request", "id", requestID, "error", err)
-	}
-
-	// Notify the signer to process the approved request
-	h.signer.ApproveRequest(requestID, pendingReq)
 
 	slog.Info("approved request",
 		"id", requestID,
@@ -1924,13 +1928,10 @@ func (h *Handler) handleDenyRequest(w http.ResponseWriter, r *http.Request, requ
 		return
 	}
 
-	// Delete the pending request
-	if err := h.storage.DeletePendingRequest(r.Context(), requestID); err != nil {
-		slog.Warn("failed to delete pending request", "id", requestID, "error", err)
+	if err := h.deliverDecision(r.Context(), requestID, pendingReq, false); err != nil {
+		h.decisionFailed(w, r, requestID, err)
+		return
 	}
-
-	// Notify the signer to deny the request
-	h.signer.DenyRequest(requestID, pendingReq)
 
 	slog.Info("denied request",
 		"id", requestID,
@@ -1942,6 +1943,16 @@ func (h *Handler) handleDenyRequest(w http.ResponseWriter, r *http.Request, requ
 		"message": "request denied",
 		"id":      requestID,
 	})
+}
+
+// decisionFailed answers an approve or deny that did not land. A request
+// that no longer waits anywhere loses its row too.
+func (h *Handler) decisionFailed(w http.ResponseWriter, r *http.Request, requestID string, err error) {
+	status, msg := decisionStatus(err)
+	if status == http.StatusGone {
+		_ = h.storage.DeletePendingRequest(r.Context(), requestID)
+	}
+	h.errorResponse(w, status, msg)
 }
 
 // Helper to generate random IDs

@@ -45,12 +45,14 @@ type mockRequestHandler struct {
 	deniedRequests   []string
 }
 
-func (m *mockRequestHandler) ApproveRequest(requestID string, pendingReq *storage.PendingRequest) {
+func (m *mockRequestHandler) ApproveRequest(requestID string, pendingReq *storage.PendingRequest) error {
 	m.approvedRequests = append(m.approvedRequests, requestID)
+	return nil
 }
 
-func (m *mockRequestHandler) DenyRequest(requestID string, pendingReq *storage.PendingRequest) {
+func (m *mockRequestHandler) DenyRequest(requestID string, pendingReq *storage.PendingRequest) error {
 	m.deniedRequests = append(m.deniedRequests, requestID)
+	return nil
 }
 
 // testHandler creates a handler with mocks for testing
