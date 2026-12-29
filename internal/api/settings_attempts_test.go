@@ -26,6 +26,14 @@ type settingsFixture struct {
 	secret string
 }
 
+// sharedMemory stands in for the shared store in tests: an in-memory limiter
+// that reports itself shared, as the Redis-backed one does.
+type sharedMemory struct{ ratelimit.Limiter }
+
+func (sharedMemory) Shared() bool { return true }
+
+func newSharedMemory() ratelimit.Limiter { return sharedMemory{ratelimit.NewMemory()} }
+
 func newSettingsFixture(t *testing.T, limiter ratelimit.Limiter) *settingsFixture {
 	t.Helper()
 	h, store := testHandler(t)
@@ -84,7 +92,7 @@ func wrongCode(valid string) string {
 }
 
 func TestAccountSettings_CodeAttemptsAreLimitedPerAccount(t *testing.T) {
-	f := newSettingsFixture(t, ratelimit.NewMemory())
+	f := newSettingsFixture(t, newSharedMemory())
 	valid := f.validCode(t)
 	limited := false
 	for i := 0; i < 50; i++ {
@@ -112,7 +120,7 @@ func TestAccountSettings_CodeAttemptsAreLimitedPerAccount(t *testing.T) {
 }
 
 func TestAccountSettings_LimitDoesNotLockSignIn(t *testing.T) {
-	f := newSettingsFixture(t, ratelimit.NewMemory())
+	f := newSettingsFixture(t, newSharedMemory())
 	valid := f.validCode(t)
 	for i := 0; i < 50; i++ {
 		if f.disable(t, wrongCode(valid), "198.51.100.7") == http.StatusTooManyRequests {
@@ -126,7 +134,7 @@ func TestAccountSettings_LimitDoesNotLockSignIn(t *testing.T) {
 }
 
 func TestAccountSettings_CorrectCodeStillWorks(t *testing.T) {
-	f := newSettingsFixture(t, ratelimit.NewMemory())
+	f := newSettingsFixture(t, newSharedMemory())
 	if code := f.disable(t, f.validCode(t), "198.51.100.8"); code != http.StatusOK {
 		t.Fatalf("correct code: status %d, want 200", code)
 	}
@@ -173,7 +181,7 @@ func (f *settingsFixture) changePassword(t *testing.T, current, ip string) int {
 }
 
 func TestAccountSettings_PasswordChangeAttemptsAreLimited(t *testing.T) {
-	f := newSettingsFixture(t, ratelimit.NewMemory())
+	f := newSettingsFixture(t, newSharedMemory())
 	limited := false
 	for i := 0; i < 50; i++ {
 		code := f.changePassword(t, "wrong-guess", "198.51.100.20")
@@ -201,7 +209,7 @@ func TestAccountSettings_PasswordChangeAttemptsAreLimited(t *testing.T) {
 }
 
 func TestAccountSettings_OneBudgetAcrossEndpoints(t *testing.T) {
-	f := newSettingsFixture(t, ratelimit.NewMemory())
+	f := newSettingsFixture(t, newSharedMemory())
 	valid := f.validCode(t)
 	// Alternate endpoints: the total must stop at the per-account budget.
 	checked := 0
@@ -223,7 +231,7 @@ func TestAccountSettings_OneBudgetAcrossEndpoints(t *testing.T) {
 }
 
 func TestAccountSettings_ParallelBurstCannotOvershoot(t *testing.T) {
-	f := newSettingsFixture(t, ratelimit.NewMemory())
+	f := newSettingsFixture(t, newSharedMemory())
 	valid := f.validCode(t)
 	const n = 40
 	codes := make(chan int, n)
@@ -238,5 +246,17 @@ func TestAccountSettings_ParallelBurstCannotOvershoot(t *testing.T) {
 	}
 	if checked > 5 {
 		t.Fatalf("a burst of %d got %d wrong codes checked, want at most 5", n, checked)
+	}
+}
+
+func TestAccountSettings_RefusedWithPerReplicaLimiterOnly(t *testing.T) {
+	// The in-memory limiter counts per replica: with two pods the budget would
+	// double, so these checks refuse rather than run on it.
+	f := newSettingsFixture(t, ratelimit.NewMemory())
+	if code := f.disable(t, f.validCode(t), "198.51.100.11"); code != http.StatusServiceUnavailable {
+		t.Fatalf("per-replica limiter only: status %d, want 503", code)
+	}
+	if code := f.changePassword(t, "password", "198.51.100.11"); code != http.StatusServiceUnavailable {
+		t.Fatalf("per-replica limiter only (password): status %d, want 503", code)
 	}
 }
