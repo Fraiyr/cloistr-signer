@@ -1,7 +1,8 @@
-Status: DRAFT
+Status: REQUIREMENTS DRAFT
 Owner: cloistr-signer
 Tier: c
 Signed-requirements: pending (operator)
+Signed-design: pending (operator)
 
 # Approve and Deny reach the request they answer: design
 
