@@ -15,9 +15,9 @@ import (
 )
 
 var (
-	ErrKeyNotFound          = errors.New("key not found")
-	ErrKeyExists            = errors.New("key already exists")
-	ErrNotAuthorized        = errors.New("not authorized")
+	ErrKeyNotFound   = errors.New("key not found")
+	ErrKeyExists     = errors.New("key already exists")
+	ErrNotAuthorized = errors.New("not authorized")
 	// ErrPermissionExpired is returned when a permission row EXISTS and its
 	// own expiry has passed. It wraps ErrNotAuthorized, so every caller that
 	// tests errors.Is(err, ErrNotAuthorized) keeps working unchanged.
@@ -242,8 +242,12 @@ type PendingRequest struct {
 	Method       string                 `json:"method"`
 	Params       map[string]interface{} `json:"params,omitempty"`
 	EventKind    *int                   `json:"event_kind,omitempty"` // For sign_event requests
-	ExpiresAt    time.Time              `json:"expires_at"`
-	CreatedAt    time.Time              `json:"created_at"`
+	// HolderAddr is the forward address of the replica where the request
+	// waits, so a decision made on another replica can be sent to it.
+	// Empty when forwarding is off (a single replica).
+	HolderAddr string    `json:"-"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // User represents a registered user account
@@ -337,7 +341,7 @@ type SessionSeal struct {
 	KeyID     string    `json:"key_id"`
 	Pubkey    string    `json:"pubkey"`
 	SessionID string    `json:"-"`
-	Mode      string    `json:"mode"` // vault, keyfile, split
+	Mode      string    `json:"mode"`    // vault, keyfile, split
 	Sliding   bool      `json:"sliding"` // "until sign-out": renewed on use with its session
 	Sealed    []byte    `json:"-"`
 	ExpiresAt time.Time `json:"expires_at"`
@@ -427,11 +431,11 @@ type LightningKey struct {
 // (challenge, wallet callback, status poll) each reach whichever replica the
 // load balancer picks.
 type LightningChallenge struct {
-	K1          string    // 32-byte hex challenge the wallet signs; primary key
-	SessionID   string    // what the browser polls with
-	Status      string    // "pending" until a valid wallet callback, then "authenticated"
-	UserID      string    // set when authenticated
-	BoundUserID string    // link challenges: the signed-in user the key is linked to
+	K1          string // 32-byte hex challenge the wallet signs; primary key
+	SessionID   string // what the browser polls with
+	Status      string // "pending" until a valid wallet callback, then "authenticated"
+	UserID      string // set when authenticated
+	BoundUserID string // link challenges: the signed-in user the key is linked to
 	IsLink      bool
 	LinkingKey  string // login challenges: the wallet key that signed it, set when authenticated
 	ExpiresAt   time.Time
@@ -805,7 +809,7 @@ type MemoryStorage struct {
 	keys               map[string]*Key
 	keysByPubkey       map[string]*Key
 	keysByName         map[string]*Key
-	keyPrevCiphertext  map[string]string // key ID -> ciphertext retained by RewrapKeyCiphertext
+	keyPrevCiphertext  map[string]string                 // key ID -> ciphertext retained by RewrapKeyCiphertext
 	permissions        map[string]map[string]*Permission // keyID -> userPubkey -> Permission
 	sessions           map[string]*Session
 	policies           map[string]*Policy

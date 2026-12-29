@@ -216,7 +216,8 @@ func (ss *SQLiteStorage) initSchema() error {
 		params TEXT,  -- JSON object
 		event_kind INTEGER,
 		created_at TEXT NOT NULL DEFAULT (datetime('now')),
-		expires_at TEXT NOT NULL
+		expires_at TEXT NOT NULL,
+		holder_addr TEXT NOT NULL DEFAULT ''
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_pending_requests_key_pubkey ON signer_pending_requests(key_pubkey);
@@ -2024,10 +2025,10 @@ func (ss *SQLiteStorage) CreatePendingRequest(ctx context.Context, req *PendingR
 		eventKind = *req.EventKind
 	}
 	_, err := ss.db.ExecContext(ctx, `
-		INSERT INTO signer_pending_requests (id, key_pubkey, client_pubkey, method, params, event_kind, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO signer_pending_requests (id, key_pubkey, client_pubkey, method, params, event_kind, created_at, expires_at, holder_addr)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		req.ID, req.KeyPubkey, req.ClientPubkey, req.Method, string(params), eventKind,
-		formatTime(req.CreatedAt), formatTime(req.ExpiresAt))
+		formatTime(req.CreatedAt), formatTime(req.ExpiresAt), req.HolderAddr)
 	return err
 }
 
@@ -2037,10 +2038,10 @@ func (ss *SQLiteStorage) GetPendingRequest(ctx context.Context, id string) (*Pen
 	var eventKind sql.NullInt64
 
 	err := ss.db.QueryRowContext(ctx, `
-		SELECT id, key_pubkey, client_pubkey, method, params, event_kind, created_at, expires_at
+		SELECT id, key_pubkey, client_pubkey, method, params, event_kind, created_at, expires_at, holder_addr
 		FROM signer_pending_requests WHERE id = ?`, id).
 		Scan(&req.ID, &req.KeyPubkey, &req.ClientPubkey, &req.Method, &params, &eventKind,
-			&createdAt, &expiresAt)
+			&createdAt, &expiresAt, &req.HolderAddr)
 	if err == sql.ErrNoRows {
 		return nil, ErrRequestNotFound
 	}

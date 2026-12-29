@@ -313,6 +313,8 @@ func (ps *PostgresStorage) migrate() error {
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 
+	ALTER TABLE signer_pending_requests ADD COLUMN IF NOT EXISTS holder_addr TEXT NOT NULL DEFAULT '';
+
 	CREATE INDEX IF NOT EXISTS idx_signer_pending_requests_key ON signer_pending_requests(key_pubkey);
 	CREATE INDEX IF NOT EXISTS idx_signer_pending_requests_expires ON signer_pending_requests(expires_at);
 
@@ -1504,9 +1506,9 @@ func (ps *PostgresStorage) CreatePendingRequest(ctx context.Context, req *Pendin
 		return err
 	}
 	_, err = ps.db.ExecContext(ctx, `
-		INSERT INTO signer_pending_requests (id, key_pubkey, client_pubkey, method, params, event_kind, expires_at, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-		req.ID, req.KeyPubkey, req.ClientPubkey, req.Method, paramsJSON, req.EventKind, req.ExpiresAt, req.CreatedAt)
+		INSERT INTO signer_pending_requests (id, key_pubkey, client_pubkey, method, params, event_kind, expires_at, created_at, holder_addr)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		req.ID, req.KeyPubkey, req.ClientPubkey, req.Method, paramsJSON, req.EventKind, req.ExpiresAt, req.CreatedAt, req.HolderAddr)
 	return err
 }
 
@@ -1515,9 +1517,9 @@ func (ps *PostgresStorage) GetPendingRequest(ctx context.Context, id string) (*P
 	var paramsJSON []byte
 	var eventKind sql.NullInt64
 	err := ps.db.QueryRowContext(ctx, `
-		SELECT id, key_pubkey, client_pubkey, method, params, event_kind, expires_at, created_at
+		SELECT id, key_pubkey, client_pubkey, method, params, event_kind, expires_at, created_at, holder_addr
 		FROM signer_pending_requests WHERE id = $1 AND expires_at > NOW()`, id).
-		Scan(&req.ID, &req.KeyPubkey, &req.ClientPubkey, &req.Method, &paramsJSON, &eventKind, &req.ExpiresAt, &req.CreatedAt)
+		Scan(&req.ID, &req.KeyPubkey, &req.ClientPubkey, &req.Method, &paramsJSON, &eventKind, &req.ExpiresAt, &req.CreatedAt, &req.HolderAddr)
 	if err == sql.ErrNoRows {
 		return nil, ErrRequestNotFound
 	}

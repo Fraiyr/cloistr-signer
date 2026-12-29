@@ -90,6 +90,7 @@ type forwarder struct {
 	allowAnyAddr bool // tests only: httptest listens on loopback
 	serve        http.HandlerFunc
 	evictLocal   func(ctx context.Context, pubkeys []string)
+	decideLocal  func(requestID string, approve bool) error
 
 	mu   sync.Mutex
 	seen map[string]time.Time
@@ -129,6 +130,12 @@ func (h *Handler) SetForwarding(secret []byte, loc KeyLocator) error {
 				h.forgetKeyLocation(ctx, pk)
 			}
 		},
+		decideLocal: func(requestID string, approve bool) error {
+			if approve {
+				return h.signer.ApproveRequest(requestID, nil)
+			}
+			return h.signer.DenyRequest(requestID, nil)
+		},
 		seen: make(map[string]time.Time),
 	}
 	return nil
@@ -144,6 +151,13 @@ func (h *Handler) ForwardHandler() http.Handler {
 			return
 		}
 		h.forward.receive(w, r)
+	})
+	mux.HandleFunc(decidePath, func(w http.ResponseWriter, r *http.Request) {
+		if h.forward == nil {
+			http.NotFound(w, r)
+			return
+		}
+		h.forward.receiveDecision(w, r)
 	})
 	mux.HandleFunc(evictPath, func(w http.ResponseWriter, r *http.Request) {
 		if h.forward == nil {

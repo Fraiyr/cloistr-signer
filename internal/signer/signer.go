@@ -71,7 +71,34 @@ type pendingRequestContext struct {
 	request      *NIP46Request
 	perm         *storage.Permission
 	resultChan   chan authResult
+
+	// mu guards closed. The first decision -- approve, deny, or the wait
+	// ending -- closes the request; every later one is refused. resultChan
+	// is sent to only by whoever closed it, so its buffer of one is never
+	// full.
+	mu     sync.Mutex
+	closed bool
 }
+
+// close marks the request decided. It reports false if something else got
+// there first.
+func (p *pendingRequestContext) close() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
+	p.closed = true
+	return true
+}
+
+// ErrRequestNotHere means the request is not waiting on this replica: it
+// may wait on another one, or it has ended.
+var ErrRequestNotHere = errors.New("request is not waiting on this replica")
+
+// ErrRequestAlreadyDecided means the request was already approved, denied
+// or timed out; a decision counts once.
+var ErrRequestAlreadyDecided = errors.New("request was already decided")
 
 // authResult contains the result of an authorization decision
 type authResult struct {
@@ -103,6 +130,7 @@ type Signer struct {
 	frostKeys              map[string]string                 // pubkey -> frost key ID (for FROST keys)
 	pendingCtx             map[string]*pendingRequestContext // requestID -> context
 	pendingCtxLock         sync.RWMutex
+	holderAddr             string               // this replica's forward address, recorded on its pending requests (SetHolderAddr)
 	seenEvents             map[string]time.Time // event ID -> first seen time (per-replica dedup across relays)
 	seenEventsLock         sync.RWMutex
 	claimer                *claim.Claimer  // cross-replica request-claim coordination (nil = disabled/single-replica)
@@ -2641,44 +2669,42 @@ POST /api/v1/requests/{id}/deny`,
 	}
 }
 
-// ApproveRequest processes an approved pending authorization request
-func (s *Signer) ApproveRequest(requestID string, pendingReq *storage.PendingRequest) {
-	s.pendingCtxLock.RLock()
-	reqCtx, exists := s.pendingCtx[requestID]
-	s.pendingCtxLock.RUnlock()
+// SetHolderAddr records this replica's forward address. Pending requests
+// carry it, so a decision made on another replica can be sent here. Call
+// before Start.
+func (s *Signer) SetHolderAddr(addr string) { s.holderAddr = addr }
 
-	if !exists {
-		slog.Warn("approve request: context not found, request may have expired", "request_id", requestID)
-		return
-	}
-
-	// Signal approval
-	select {
-	case reqCtx.resultChan <- authResult{approved: true, perm: reqCtx.perm}:
-		slog.Info("request approved", "request_id", requestID, "method", pendingReq.Method)
-	default:
-		slog.Warn("approve request: could not send result, channel may be closed", "request_id", requestID)
-	}
+// ApproveRequest delivers a one-time approval to a request waiting on this
+// replica. It returns nil only when the waiting request took the decision;
+// ErrRequestNotHere if no such request waits here; ErrRequestAlreadyDecided
+// if it was already decided. It never saves a grant.
+func (s *Signer) ApproveRequest(requestID string, pendingReq *storage.PendingRequest) error {
+	return s.decide(requestID, pendingReq, true)
 }
 
-// DenyRequest sends a denial response for a pending authorization request
-func (s *Signer) DenyRequest(requestID string, pendingReq *storage.PendingRequest) {
+// DenyRequest delivers a denial, with the same answers as ApproveRequest.
+func (s *Signer) DenyRequest(requestID string, pendingReq *storage.PendingRequest) error {
+	return s.decide(requestID, pendingReq, false)
+}
+
+func (s *Signer) decide(requestID string, pendingReq *storage.PendingRequest, approve bool) error {
 	s.pendingCtxLock.RLock()
 	reqCtx, exists := s.pendingCtx[requestID]
 	s.pendingCtxLock.RUnlock()
-
 	if !exists {
-		slog.Warn("deny request: context not found, request may have expired", "request_id", requestID)
-		return
+		return ErrRequestNotHere
 	}
-
-	// Signal denial
-	select {
-	case reqCtx.resultChan <- authResult{approved: false}:
-		slog.Info("request denied", "request_id", requestID, "method", pendingReq.Method)
-	default:
-		slog.Warn("deny request: could not send result, channel may be closed", "request_id", requestID)
+	if !reqCtx.close() {
+		slog.Info("decision refused: request already decided", "request_id", requestID, "approve", approve)
+		return ErrRequestAlreadyDecided
 	}
+	reqCtx.resultChan <- authResult{approved: approve, perm: reqCtx.perm}
+	method := ""
+	if pendingReq != nil {
+		method = pendingReq.Method
+	}
+	slog.Info("request decided", "request_id", requestID, "method", method, "approve", approve)
+	return nil
 }
 
 // storePendingContext stores the context for a pending authorization request
@@ -2718,6 +2744,7 @@ func (s *Signer) waitForAuthorization(ctx context.Context, reqCtx *pendingReques
 		Method:       reqCtx.request.Method,
 		Params:       make(map[string]interface{}),
 		EventKind:    eventKind,
+		HolderAddr:   s.holderAddr,
 		ExpiresAt:    time.Now().Add(timeout),
 		CreatedAt:    time.Now(),
 	}
@@ -2731,7 +2758,7 @@ func (s *Signer) waitForAuthorization(ctx context.Context, reqCtx *pendingReques
 		return false, nil, fmt.Errorf("failed to create pending request: %w", err)
 	}
 
-	// Create result channel
+	// Create result channel before the request can be found
 	reqCtx.resultChan = make(chan authResult, 1)
 
 	// Store context for later retrieval
@@ -2749,31 +2776,53 @@ func (s *Signer) waitForAuthorization(ctx context.Context, reqCtx *pendingReques
 		"timeout", timeout,
 	)
 
-	// Poll the database as a fallback for cross-replica approvals. When the
-	// approve API lands on a different replica, the in-memory channel never
-	// fires, but the permission IS saved to the database. A 2s poll catches
-	// this without hammering the DB.
-	pollTicker := time.NewTicker(2 * time.Second)
-	defer pollTicker.Stop()
+	// Decisions reach this wait through resultChan: made here, or made on
+	// another replica and forwarded here (HolderAddr). The database poll is
+	// only a fallback for a deployment without forwarding, and it may count
+	// as approval only a grant that did not exist when the request began --
+	// one somebody just saved with "remember". A grant that already existed
+	// is the reason this request is waiting (ask every time), never its
+	// answer.
+	var pollC <-chan time.Time
+	if reqCtx.perm == nil && s.holderAddr == "" {
+		pollTicker := time.NewTicker(2 * time.Second)
+		defer pollTicker.Stop()
+		pollC = pollTicker.C
+	}
 	deadline := time.After(timeout)
+
+	// ended closes the request on the wait's own account. If a decision
+	// won the race, take it instead.
+	ended := func(err error) (bool, *storage.Permission, error) {
+		if reqCtx.close() {
+			return false, nil, err
+		}
+		result := <-reqCtx.resultChan
+		return result.approved, result.perm, nil
+	}
 
 	for {
 		select {
 		case result := <-reqCtx.resultChan:
 			return result.approved, result.perm, nil
-		case <-pollTicker.C:
+		case <-pollC:
 			perm, err := s.storage.GetPermission(ctx, reqCtx.targetPubkey, reqCtx.clientPubkey)
-			if err == nil {
-				slog.Info("cross-replica approval detected via DB poll",
-					"request_id", requestID,
-					"client", shorten.ID(reqCtx.clientPubkey),
-				)
-				return true, perm, nil
+			if err != nil || !s.isMethodAllowed(perm, reqCtx.request.Method) || s.shouldRequireApproval(ctx, reqCtx.targetPubkey, perm) {
+				continue
 			}
+			if !reqCtx.close() {
+				result := <-reqCtx.resultChan
+				return result.approved, result.perm, nil
+			}
+			slog.Info("cross-replica approval detected via DB poll",
+				"request_id", requestID,
+				"client", shorten.ID(reqCtx.clientPubkey),
+			)
+			return true, perm, nil
 		case <-deadline:
-			return false, nil, fmt.Errorf("authorization timeout")
+			return ended(fmt.Errorf("authorization timeout"))
 		case <-ctx.Done():
-			return false, nil, ctx.Err()
+			return ended(ctx.Err())
 		}
 	}
 }
