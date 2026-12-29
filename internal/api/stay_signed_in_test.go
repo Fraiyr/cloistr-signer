@@ -13,6 +13,7 @@ import (
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
@@ -749,6 +750,11 @@ func (f *staySignedInFixture) changePassword(t *testing.T, token string, browser
 		req.Header.Set("Sec-Fetch-Mode", "cors")
 	}
 	rr := httptest.NewRecorder()
+	// Password change applies the settings attempt limit, which refuses with
+	// no limiter configured (production always has one).
+	if f.h.limiter == nil {
+		f.h.SetLimiter(ratelimit.NewMemory())
+	}
 	f.h.handleUserChangePassword(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("change password: %d %s", rr.Code, rr.Body.String())
