@@ -749,6 +749,11 @@ func (f *staySignedInFixture) changePassword(t *testing.T, token string, browser
 		req.Header.Set("Sec-Fetch-Mode", "cors")
 	}
 	rr := httptest.NewRecorder()
+	// Password change applies the settings attempt limit, which refuses with
+	// no limiter configured (production always has one).
+	if f.h.limiter == nil {
+		f.h.SetLimiter(newSharedMemory())
+	}
 	f.h.handleUserChangePassword(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("change password: %d %s", rr.Code, rr.Body.String())

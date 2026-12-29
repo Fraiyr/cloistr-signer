@@ -116,6 +116,16 @@ func (r *redisLimiter) Release(ctx context.Context, key string) error {
 
 // --- memory-backed ---
 
+// Shared reports whether a limiter counts across replicas. Only the
+// Redis-backed limiter does; the in-memory one counts per process.
+func Shared(l Limiter) bool {
+	s, ok := l.(interface{ Shared() bool })
+	return ok && s.Shared()
+}
+
+// Shared: the Redis-backed limiter counts across every replica.
+func (r *redisLimiter) Shared() bool { return true }
+
 type memoryLimiter struct {
 	mu      sync.Mutex
 	windows map[string]*memWindow

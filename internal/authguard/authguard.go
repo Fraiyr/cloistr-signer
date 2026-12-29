@@ -148,3 +148,88 @@ func (g *Guard) CheckMFA(ctx context.Context, user *storage.User, code string) b
 	user.BackupCodesUsed++
 	return true
 }
+
+// Account settings that a signed-in session can reach and that check a code
+// or a password (password change, MFA enable and disable) share ONE budget per
+// account and one per IP, separate from sign-in's:
+//
+//   - Separate, because a wrong value here must not count toward the sign-in
+//     lockout: whoever holds a stolen session could otherwise lock the owner
+//     out of signing in.
+//   - Shared across these endpoints, so moving between them gives no extra
+//     guesses.
+//   - FAIL CLOSED. Unlike sign-in, these can wait: when the limiter store
+//     cannot be reached (or none is configured) the attempt is refused, so an
+//     outage never turns into unlimited guessing.
+//   - Checked BEFORE the password or code, and reserved atomically up front, so
+//     the right value is refused while the budget is spent and a parallel burst
+//     cannot overshoot.
+const (
+	SettingsAttemptsPerAccount = 5
+	SettingsAttemptsPerIP      = 30
+)
+
+// SettingsStatus is why BeginSettings refused: 429 for a spent budget, 503
+// when the limiter cannot be consulted.
+type SettingsStatus int
+
+const (
+	SettingsOK          SettingsStatus = 0
+	SettingsLimited     SettingsStatus = http.StatusTooManyRequests
+	SettingsUnavailable SettingsStatus = http.StatusServiceUnavailable
+)
+
+// BeginSettings reserves one attempt for an account-settings check by userID.
+// On refusal it returns a nil Attempt and the HTTP status to answer.
+func (g *Guard) BeginSettings(r *http.Request, userID string) (*Attempt, SettingsStatus) {
+	if g.Limiter == nil {
+		slog.Warn("account settings check refused: no attempt limiter configured")
+		return nil, SettingsUnavailable
+	}
+	if !ratelimit.Shared(g.Limiter) {
+		// A per-replica count multiplies the budget by the number of pods.
+		slog.Error("account settings check refused: attempt limiter is per replica, not shared (set CACHE_URL)")
+		return nil, SettingsUnavailable
+	}
+	ctx := r.Context()
+	window := time.Duration(g.Cfg.Auth.AttemptWindowMinutes) * time.Minute
+	if window <= 0 {
+		window = 15 * time.Minute
+	}
+	a := &Attempt{g: g}
+	key := "settings:acct:" + ratelimit.HashKey(userID)
+	allowed, err := g.Limiter.Allow(ctx, key, SettingsAttemptsPerAccount, window)
+	a.keys = append(a.keys, key)
+	if err != nil {
+		slog.Warn("account settings check refused: attempt limiter unreachable", "error", err)
+		a.release(ctx)
+		return nil, SettingsUnavailable
+	}
+	if !allowed {
+		a.release(ctx)
+		return nil, SettingsLimited
+	}
+	if g.IPHasher != nil && g.Cfg.Recovery.TrustedProxyHeader != "" {
+		raw := r.Header.Get(g.Cfg.Recovery.TrustedProxyHeader)
+		if ip := strings.TrimSpace(strings.SplitN(raw, ",", 2)[0]); ip != "" {
+			allowed, ipKey, err := ratelimit.AllowIP(ctx, g.Limiter, g.IPHasher, "settings:ip:", ip, SettingsAttemptsPerIP, window)
+			if ipKey != "" {
+				a.keys = append(a.keys, ipKey)
+			}
+			if err != nil {
+				slog.Warn("account settings check refused: attempt limiter unreachable", "error", err)
+				a.release(ctx)
+				return nil, SettingsUnavailable
+			}
+			if !allowed {
+				a.release(ctx)
+				return nil, SettingsLimited
+			}
+		}
+	}
+	return a, SettingsOK
+}
+
+// Wrong records a wrong value in a settings check: the reservation is kept,
+// and NOTHING is added to the sign-in lockout (see BeginSettings).
+func (a *Attempt) Wrong() { a.failed = true }
