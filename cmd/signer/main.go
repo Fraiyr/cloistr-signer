@@ -29,6 +29,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/relayaddr"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/retired"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/sessionstore"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
@@ -252,6 +253,9 @@ func main() {
 		slog.Warn("recovery rate limiter: using memory backend (per-replica; accurate only with a single replica)")
 		recoveryLimiter = ratelimit.NewMemory()
 	}
+	if !ratelimit.Shared(recoveryLimiter) {
+		slog.Error("ATTEMPT LIMITS ARE PER REPLICA: no shared limiter store; password change and MFA settings checks will be REFUSED until CACHE_URL points at a reachable store")
+	}
 	apiHandler.SetLimiter(recoveryLimiter)
 
 	// IP hasher for per-IP rate limiting. Created unconditionally — it is cheap
@@ -312,6 +316,9 @@ func main() {
 	handler := api.CORSMiddleware(cfg)(metrics.Middleware(mux))
 	// Off by default: maps who connects to the public port (SIGNER_CALLER_LOG).
 	handler = callerlog.Middleware(cfg.CallerLog)(handler)
+	// Retired paths are refused here too, not only at the edge: calls from
+	// inside the cluster never pass the edge.
+	handler = retired.Middleware(cfg.OpenFrostMigrateB)(handler)
 
 	server := &http.Server{
 		Addr:         cfg.Server.Address,

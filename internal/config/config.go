@@ -42,6 +42,9 @@ type Config struct {
 	// CallerLog logs each connecting address and first path segment once an
 	// hour (SIGNER_CALLER_LOG=true), to map the signer's callers. Default off.
 	CallerLog bool `yaml:"-"`
+	// OpenFrostMigrateB keeps the retired frost-migrate-b routes open
+	// (SIGNER_OPEN_FROST_MIGRATE_B=true; staging only). Default closed.
+	OpenFrostMigrateB bool `yaml:"-"`
 	// ShutdownDrainSeconds is how long the pod keeps serving after SIGTERM with
 	// readiness failing, so traffic moves off it before it closes (SHUTDOWN_DRAIN_SECONDS, default 10).
 	ShutdownDrainSeconds int            `yaml:"shutdown_drain_seconds"`
@@ -441,6 +444,7 @@ func Load() (*Config, error) {
 	}
 	cfg.ForwardPort = getEnv("SIGNER_FORWARD_PORT", "7778")
 	cfg.CallerLog = os.Getenv("SIGNER_CALLER_LOG") == "true"
+	cfg.OpenFrostMigrateB = os.Getenv("SIGNER_OPEN_FROST_MIGRATE_B") == "true"
 	cfg.ShutdownDrainSeconds = getEnvInt("SHUTDOWN_DRAIN_SECONDS", 10)
 	cfg.PodIP = os.Getenv("POD_IP")
 	if ttlStr := os.Getenv("REQUEST_CLAIM_TTL_SECONDS"); ttlStr != "" {

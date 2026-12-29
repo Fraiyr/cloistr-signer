@@ -55,6 +55,7 @@ type Handler struct {
 	ipHasher         *ratelimit.IPHasher // rotating HMAC hasher for per-IP keys (nil = IP limiting disabled)
 	keyLoads         keyLoadTracker      // key unlocks in flight on this replica (see key_load_tracker.go)
 	forward          *forwarder          // cross-replica session forwarding (nil = disabled, see forward.go)
+	routeBudget      time.Duration       // answerInTime deadline; 0 = defaultRouteBudget (tests shorten it)
 	accountVault     accountVault        // Vault deletions for account deletion (nil = Vault disabled)
 	vaultToken       vaultTokenStatuser  // the signer's own Vault token, for /health (nil = Vault disabled)
 	draining         atomic.Bool         // set on SIGTERM; fails readiness while in-flight work finishes
@@ -453,11 +454,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/bunker/", h.handleBunkerConnect)
 
 	// Nostrconnect (client-initiated connection)
-	mux.HandleFunc("/api/v1/nostrconnect", h.handleNostrConnect)
+	mux.HandleFunc("/api/v1/nostrconnect", h.answerInTime("nostrconnect", h.handleNostrConnect))
 	// SSO: auto-approve nostrconnect with stored consent (unified-auth-design §5)
-	mux.HandleFunc("/api/v1/nostrconnect/session", h.handleNostrConnectSession)
+	mux.HandleFunc("/api/v1/nostrconnect/session", h.answerInTime("nostrconnect/session", h.handleNostrConnectSession))
 	// SSO: revoke all app consents and NIP-46 permissions for the caller
-	mux.HandleFunc("/api/v1/nostrconnect/revoke", h.handleNostrConnectRevoke)
+	mux.HandleFunc("/api/v1/nostrconnect/revoke", h.answerInTime("nostrconnect/revoke", h.handleNostrConnectRevoke))
 
 	// NIP-05
 	mux.HandleFunc("/.well-known/nostr.json", h.handleNIP05)
