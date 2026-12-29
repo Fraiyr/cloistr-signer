@@ -255,6 +255,10 @@ type AuthConfig struct {
 	// Cross-subdomain SSO (unified-auth-design §5)
 	CookieDomain   string   `yaml:"cookie_domain"`   // Parent-domain for auth cookie, e.g. ".cloistr.xyz". Empty = host-only (dev/localhost).
 	AllowedOrigins []string `yaml:"allowed_origins"` // Extra CORS origins beyond *.cloistr.xyz and localhost (escape hatch).
+	// CORSDenySuffixes are domains whose origins get no credentialed CORS,
+	// checked first (CORS_DENY_SUFFIXES, comma list; production sets
+	// staging.cloistr.xyz). Matched on a label boundary. Empty by default.
+	CORSDenySuffixes []string `yaml:"cors_deny_suffixes"`
 }
 
 // WebAuthnConfig holds WebAuthn/passkey configuration
@@ -537,6 +541,14 @@ func Load() (*Config, error) {
 	}
 	if allowedOrigins := os.Getenv("ALLOWED_ORIGINS"); allowedOrigins != "" {
 		cfg.Auth.AllowedOrigins = strings.Split(allowedOrigins, ",")
+	}
+	if deny := os.Getenv("CORS_DENY_SUFFIXES"); deny != "" {
+		cfg.Auth.CORSDenySuffixes = nil
+		for _, d := range strings.Split(deny, ",") {
+			if d = strings.ToLower(strings.Trim(strings.TrimSpace(d), ".")); d != "" {
+				cfg.Auth.CORSDenySuffixes = append(cfg.Auth.CORSDenySuffixes, d)
+			}
+		}
 	}
 
 	// WebAuthn configuration (RPID and origins are required; see Validate)

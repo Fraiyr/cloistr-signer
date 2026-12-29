@@ -61,6 +61,8 @@ func CORSMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
 //   - http://localhost[:<port>] and http://127.0.0.1[:<port>] (local dev)
 //   - Any entry in cfg.Auth.AllowedOrigins (escape hatch)
 //
+// Never allowed, over all of the above: a host in cfg.Auth.CORSDenySuffixes.
+//
 // NEVER allowed when this function returns false: the middleware will NOT set
 // Access-Control-Allow-Origin, so the browser blocks the credentialed request.
 func isAllowedOrigin(origin string, cfg *config.Config) bool {
@@ -73,6 +75,17 @@ func isAllowedOrigin(origin string, cfg *config.Config) bool {
 	if !strings.HasPrefix(host, "[") {
 		if idx := strings.LastIndex(host, ":"); idx >= 0 {
 			host = host[:idx]
+		}
+	}
+
+	host = strings.ToLower(host)
+
+	// Denied domains first, over every rule below (CORS_DENY_SUFFIXES): the
+	// domain itself or any subdomain, on a label boundary.
+	for _, d := range cfg.Auth.CORSDenySuffixes {
+		d = strings.ToLower(strings.Trim(d, "."))
+		if d != "" && (host == d || strings.HasSuffix(host, "."+d)) {
+			return false
 		}
 	}
 
