@@ -28,6 +28,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/relayaddr"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/retired"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/sessionstore"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
@@ -312,6 +313,9 @@ func main() {
 	// recording. NIP-05 sets its own Access-Control-Allow-Origin: * and is not
 	// affected because CORSMiddleware only activates on /api/v1/* paths.
 	handler := api.CORSMiddleware(cfg)(metrics.Middleware(mux))
+	// Retired paths are refused here too, not only at the edge: calls from
+	// inside the cluster never pass the edge.
+	handler = retired.Middleware(cfg.OpenFrostMigrateB)(handler)
 
 	server := &http.Server{
 		Addr:         cfg.Server.Address,
