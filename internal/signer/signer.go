@@ -2456,7 +2456,6 @@ func (s *Signer) SendNostrConnectResponse(ctx context.Context, signerPubkey, cli
 		"relay", relayURL, // as the client requested it
 		"dialed_relay", s.relayClient.DialURL(relayURL),
 		"event_id", event.ID,
-		"response_json", string(data),
 		"signer_pubkey", signerPubkey,
 	)
 }

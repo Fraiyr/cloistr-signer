@@ -16,6 +16,10 @@ import (
 // with no status at all, which is what cross-app sign-in showed.
 const defaultRouteBudget = 12 * time.Second
 
+// beforeAnswer runs just before answerInTime picks its answer. Tests use it to
+// make the handler finish AND the deadline pass first, so both are ready.
+var beforeAnswer = func() {}
+
 func (h *Handler) budget() time.Duration {
 	if h.routeBudget > 0 {
 		return h.routeBudget
@@ -81,8 +85,18 @@ func (h *Handler) answerInTime(route string, next http.HandlerFunc) http.Handler
 			next(buf, r.WithContext(ctx))
 		}()
 
+		beforeAnswer()
+		finished := false
 		select {
 		case <-done:
+			// Both can be ready at once. An answer produced after the deadline
+			// may describe work that was cancelled (a revoke that deleted
+			// nothing), so it is never passed on as success.
+			finished = ctx.Err() == nil
+		case <-ctx.Done():
+		}
+
+		if finished {
 			status := buf.status
 			if panicked {
 				h.errorResponse(w, http.StatusInternalServerError, "internal error")
@@ -99,7 +113,7 @@ func (h *Handler) answerInTime(route string, next http.HandlerFunc) http.Handler
 			}
 			slog.Info("api request", "route", route, "method", r.Method, "status", status,
 				"duration_ms", time.Since(start).Milliseconds())
-		case <-ctx.Done():
+		} else {
 			buf.mu.Lock()
 			buf.abandoned = true
 			buf.mu.Unlock()

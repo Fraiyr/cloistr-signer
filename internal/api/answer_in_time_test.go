@@ -102,3 +102,28 @@ func TestAnswerInTime_PanicIsA500NotACrash(t *testing.T) {
 		t.Fatalf("status %d, want 500", rr.Code)
 	}
 }
+
+// A handler that answers only after its deadline has passed (it saw the
+// cancellation) must never have that answer passed on as success: it may say
+// "revoked" when nothing was deleted. Both outcomes are ready at once here, so
+// this repeats to catch the race.
+func TestAnswerInTime_AnswerAfterDeadlineIsBusy(t *testing.T) {
+	h, _ := testHandler(t)
+	h.routeBudget = 5 * time.Millisecond
+	finished := make(chan struct{}, 1)
+	late := func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+		h.jsonResponse(w, http.StatusOK, map[string]string{"revoked": "yes"})
+		finished <- struct{}{}
+	}
+	prev := beforeAnswer
+	beforeAnswer = func() { <-finished; time.Sleep(time.Millisecond) } // handler done, deadline passed
+	defer func() { beforeAnswer = prev }()
+	for i := 0; i < 50; i++ {
+		rr := httptest.NewRecorder()
+		h.answerInTime("nostrconnect/revoke", late)(rr, httptest.NewRequest(http.MethodPost, "/", nil))
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("run %d: status %d after the deadline, want 503", i, rr.Code)
+		}
+	}
+}
