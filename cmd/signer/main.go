@@ -325,7 +325,7 @@ func main() {
 	// preflight OPTIONS requests get the ACAO headers before any metric
 	// recording. NIP-05 sets its own Access-Control-Allow-Origin: * and is not
 	// affected because CORSMiddleware only activates on /api/v1/* paths.
-	handler := api.CORSMiddleware(cfg)(metrics.Middleware(mux))
+	handler := api.CORSMiddleware(cfg)(metrics.Middleware(apiHandler.NameAccount(mux)))
 	// Off by default: maps who connects to the public port (SIGNER_CALLER_LOG).
 	handler = callerlog.Middleware(cfg.CallerLog)(handler)
 	// Retired paths are refused here too, not only at the edge: calls from

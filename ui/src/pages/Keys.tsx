@@ -37,6 +37,12 @@ export function KeysPage() {
   // P7 Path B: modal for pasting a nsec from a third-party client.
   const [showImportFrostModal, setShowImportFrostModal] = useState(false);
 
+  // Sign in again BEFORE a form opens, so nothing is typed into a page that
+  // turns out to belong to someone else.
+  const afterFullAuth = async (open: () => void) => {
+    if (await requireFullAuth()) open();
+  };
+
   const { data: keys, isLoading } = useQuery({
     queryKey: ['keys'],
     queryFn: () => apiClient.listKeys(),
@@ -155,7 +161,7 @@ export function KeysPage() {
         <div style={{ display: 'flex', gap: '8px' }}>
           <button
             className="btn btn-secondary"
-            onClick={() => setShowImportFrostModal(true)}
+            onClick={() => afterFullAuth(() => setShowImportFrostModal(true))}
             disabled={importFrostMutation.isPending}
             title="Import an existing nsec from a third-party client (Damus, Amethyst, etc.) as a FROST key. The nsec never leaves this browser tab."
           >
@@ -163,7 +169,7 @@ export function KeysPage() {
           </button>
           <button
             className="btn btn-secondary"
-            onClick={() => generatePhraseMutation.mutate()}
+            onClick={() => afterFullAuth(() => generatePhraseMutation.mutate())}
             disabled={generatePhraseMutation.isPending || frostCreateMutation.isPending}
             title="Create a 2-of-N FROST key. The signer holds one share, this browser holds the other; signing requires both. A 24-word phrase is shown for lost-device recovery."
           >
@@ -173,7 +179,7 @@ export function KeysPage() {
                 ? '⏳ Running DKG…'
                 : '🛡️ Create FROST key'}
           </button>
-          <button className="btn btn-primary" onClick={() => setShowCreateModal(true)}>
+          <button className="btn btn-primary" onClick={() => afterFullAuth(() => setShowCreateModal(true))}>
             + Create Key
           </button>
         </div>
@@ -248,7 +254,7 @@ export function KeysPage() {
             <div className="empty-state-icon">🔑</div>
             <div className="empty-state-title">No Keys Yet</div>
             <p>Create your first signing key to get started.</p>
-            <button className="btn btn-primary" onClick={() => setShowCreateModal(true)}>
+            <button className="btn btn-primary" onClick={() => afterFullAuth(() => setShowCreateModal(true))}>
               Create Key
             </button>
           </div>

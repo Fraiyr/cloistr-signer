@@ -428,6 +428,7 @@ function base64UrlToArrayBuffer(base64url: string): ArrayBuffer {
 // ---------------------------------------------------------------------------
 
 function PasskeysCard() {
+  const { requireFullAuth } = useSignerAuth();
   const [name, setName] = useState('Passkey');
   const [status, setStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [errorMessage, setErrorMessage] = useState('');
@@ -439,6 +440,7 @@ function PasskeysCard() {
   const registerPasskey = useCallback(async () => {
     setStatus('idle');
     setErrorMessage('');
+    if (!(await requireFullAuth())) return;
 
     try {
       // Step 1 – get options from the server.
@@ -496,7 +498,7 @@ function PasskeysCard() {
       );
       setStatus('error');
     }
-  }, [name]);
+  }, [name, requireFullAuth]);
 
   if (!webAuthnAvailable) {
     return null;
@@ -566,6 +568,7 @@ function PasskeysCard() {
 const LIGHTNING_POLL_INTERVAL_MS = 2000;
 
 function LightningCard() {
+  const { requireFullAuth } = useSignerAuth();
   // Linked keys list
   const [keys, setKeys] = useState<LightningKey[]>([]);
   const [loadError, setLoadError] = useState('');
@@ -624,6 +627,7 @@ function LightningCard() {
   // -------------------------------------------------------------------------
   const startLink = useCallback(async () => {
     setLinkError('');
+    if (!(await requireFullAuth())) return;
     setPhase('pending');
     setCopied(false);
 
@@ -662,7 +666,7 @@ function LightningCard() {
       setPhase('error');
       setLinkError(err instanceof Error ? err.message : 'Failed to start wallet link');
     }
-  }, [loadKeys]);
+  }, [loadKeys, requireFullAuth]);
 
   const cancelLink = useCallback(() => {
     if (pollRef.current !== null) {

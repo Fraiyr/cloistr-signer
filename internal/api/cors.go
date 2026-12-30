@@ -34,7 +34,7 @@ func CORSMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, "+accountHeader)
 				w.Header().Set("Access-Control-Max-Age", "86400")
 				// Vary: Origin so that caches don't return a response with the
 				// wrong ACAO header to a different origin.

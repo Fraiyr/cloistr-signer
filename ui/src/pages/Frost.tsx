@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import apiClient from '../api/client';
+import { useSignerAuth } from '../hooks/useSignerAuth';
 import type { FrostKey } from '../types/api';
 
 export function FrostPage() {
   const queryClient = useQueryClient();
+  const { requireFullAuth } = useSignerAuth();
   const [showCreateModal, setShowCreateModal] = useState(false);
 
   const { data: frostKeys, isLoading } = useQuery({
@@ -25,7 +27,7 @@ export function FrostPage() {
     <div>
       <div className="page-header">
         <h1 className="page-title">FROST Keys</h1>
-        <button className="btn btn-primary" onClick={() => setShowCreateModal(true)}>
+        <button className="btn btn-primary" onClick={async () => { if (await requireFullAuth()) setShowCreateModal(true); }}>
           + Create FROST Key
         </button>
       </div>
@@ -54,7 +56,7 @@ export function FrostPage() {
             <div className="empty-state-icon">❄️</div>
             <div className="empty-state-title">No FROST Keys</div>
             <p>Create a threshold signing key for enhanced security.</p>
-            <button className="btn btn-primary" onClick={() => setShowCreateModal(true)}>
+            <button className="btn btn-primary" onClick={async () => { if (await requireFullAuth()) setShowCreateModal(true); }}>
               Create FROST Key
             </button>
           </div>
