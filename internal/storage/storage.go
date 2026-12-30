@@ -15,9 +15,9 @@ import (
 )
 
 var (
-	ErrKeyNotFound          = errors.New("key not found")
-	ErrKeyExists            = errors.New("key already exists")
-	ErrNotAuthorized        = errors.New("not authorized")
+	ErrKeyNotFound   = errors.New("key not found")
+	ErrKeyExists     = errors.New("key already exists")
+	ErrNotAuthorized = errors.New("not authorized")
 	// ErrPermissionExpired is returned when a permission row EXISTS and its
 	// own expiry has passed. It wraps ErrNotAuthorized, so every caller that
 	// tests errors.Is(err, ErrNotAuthorized) keeps working unchanged.
@@ -326,6 +326,11 @@ type UserSession struct {
 	LastActivity         *time.Time `json:"last_activity,omitempty"` // Last request time for inactivity tracking
 	ExpiresAt            time.Time  `json:"expires_at"`              // Absolute expiry (30 days for remember, or max session length)
 	CreatedAt            time.Time  `json:"created_at"`
+	// VaultTokenDeadAt is set once a renew attempt fails as unrenewable (Vault
+	// 403, see isVaultForbidden), so later refresh passes skip calling Vault
+	// again for this session. Nil while the token is still live or merely had
+	// a transient renewal failure.
+	VaultTokenDeadAt *time.Time `json:"vault_token_dead_at,omitempty"`
 }
 
 // SessionSeal is a sealed copy of a decrypted user key, kept so any replica can
@@ -337,7 +342,7 @@ type SessionSeal struct {
 	KeyID     string    `json:"key_id"`
 	Pubkey    string    `json:"pubkey"`
 	SessionID string    `json:"-"`
-	Mode      string    `json:"mode"` // vault, keyfile, split
+	Mode      string    `json:"mode"`    // vault, keyfile, split
 	Sliding   bool      `json:"sliding"` // "until sign-out": renewed on use with its session
 	Sealed    []byte    `json:"-"`
 	ExpiresAt time.Time `json:"expires_at"`
@@ -427,11 +432,11 @@ type LightningKey struct {
 // (challenge, wallet callback, status poll) each reach whichever replica the
 // load balancer picks.
 type LightningChallenge struct {
-	K1          string    // 32-byte hex challenge the wallet signs; primary key
-	SessionID   string    // what the browser polls with
-	Status      string    // "pending" until a valid wallet callback, then "authenticated"
-	UserID      string    // set when authenticated
-	BoundUserID string    // link challenges: the signed-in user the key is linked to
+	K1          string // 32-byte hex challenge the wallet signs; primary key
+	SessionID   string // what the browser polls with
+	Status      string // "pending" until a valid wallet callback, then "authenticated"
+	UserID      string // set when authenticated
+	BoundUserID string // link challenges: the signed-in user the key is linked to
 	IsLink      bool
 	LinkingKey  string // login challenges: the wallet key that signed it, set when authenticated
 	ExpiresAt   time.Time
@@ -656,6 +661,12 @@ type Storage interface {
 	// response is issued before Vault userpass finishes, so the session starts
 	// with an empty VaultToken and this method fills it in when Vault answers.
 	UpdateUserSessionVaultToken(ctx context.Context, id, vaultToken string) error
+	// MarkUserSessionVaultDead records that vaultToken, held by this session,
+	// can no longer be renewed (Vault 403), so later passes skip it. It does
+	// nothing if the session holds another token by now. A new token
+	// (UpdateUserSessionVaultToken) clears the mark. The session itself lives on:
+	// it may still sign through a "stay signed in" seal.
+	MarkUserSessionVaultDead(ctx context.Context, id, vaultToken string) error
 	DeleteUserSession(ctx context.Context, id string) error
 	DeleteUserSessions(ctx context.Context, userID string) error
 	CleanExpiredUserSessions(ctx context.Context) error
@@ -812,7 +823,7 @@ type MemoryStorage struct {
 	keys               map[string]*Key
 	keysByPubkey       map[string]*Key
 	keysByName         map[string]*Key
-	keyPrevCiphertext  map[string]string // key ID -> ciphertext retained by RewrapKeyCiphertext
+	keyPrevCiphertext  map[string]string                 // key ID -> ciphertext retained by RewrapKeyCiphertext
 	permissions        map[string]map[string]*Permission // keyID -> userPubkey -> Permission
 	sessions           map[string]*Session
 	policies           map[string]*Policy
@@ -1969,6 +1980,23 @@ func (m *MemoryStorage) UpdateUserSessionVaultToken(ctx context.Context, id, vau
 	}
 
 	session.VaultToken = vaultToken
+	session.VaultTokenDeadAt = nil
+	return nil
+}
+
+func (m *MemoryStorage) MarkUserSessionVaultDead(ctx context.Context, id, vaultToken string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	session, exists := m.userSessions[id]
+	if !exists {
+		return ErrSessionNotFound
+	}
+
+	if session.VaultToken == vaultToken {
+		now := time.Now()
+		session.VaultTokenDeadAt = &now
+	}
 	return nil
 }
 

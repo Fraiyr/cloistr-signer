@@ -458,7 +458,6 @@ func (h *Handler) RunStaySignedIn(ctx context.Context) {
 	if h.stay == nil {
 		return
 	}
-	h.reconcileSeals(ctx)
 	t := time.NewTicker(sealReconcileInterval)
 	defer t.Stop()
 	rot := time.NewTicker(sealRotationInterval)

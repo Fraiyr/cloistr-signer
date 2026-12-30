@@ -34,11 +34,11 @@ type Config struct {
 	// holding the user's unlocked key (see internal/api/forward.go). Disabled
 	// unless ForwardSecret is set (>= 32 bytes, same on every replica) and
 	// CacheURL is set (the key-location registry lives in Dragonfly).
-	ForwardSecret string `yaml:"-"`            // SIGNER_FORWARD_SECRET
+	ForwardSecret string `yaml:"-"` // SIGNER_FORWARD_SECRET
 	// DistributedFrost turns on threshold key generation and signing together with
 	// other signers (DISTRIBUTED_FROST_ENABLED). Off by default.
-	DistributedFrost bool `yaml:"distributed_frost"`
-	ForwardPort   string `yaml:"forward_port"` // SIGNER_FORWARD_PORT, pod-to-pod listener (default 7778)
+	DistributedFrost bool   `yaml:"distributed_frost"`
+	ForwardPort      string `yaml:"forward_port"` // SIGNER_FORWARD_PORT, pod-to-pod listener (default 7778)
 	// CallerLog logs each connecting address and first path segment once an
 	// hour (SIGNER_CALLER_LOG=true), to map the signer's callers. Default off.
 	CallerLog bool `yaml:"-"`
@@ -47,9 +47,17 @@ type Config struct {
 	OpenFrostMigrateB bool `yaml:"-"`
 	// ShutdownDrainSeconds is how long the pod keeps serving after SIGTERM with
 	// readiness failing, so traffic moves off it before it closes (SHUTDOWN_DRAIN_SECONDS, default 10).
-	ShutdownDrainSeconds int            `yaml:"shutdown_drain_seconds"`
-	PodIP                string         `yaml:"-"`        // POD_IP (downward API); auto-detected when empty
-	Recovery             RecoveryConfig `yaml:"recovery"` // Gating for the unauthenticated account-recovery endpoints
+	ShutdownDrainSeconds int `yaml:"shutdown_drain_seconds"`
+	// ReadyDeadlineSeconds bounds how long /health/ready reports not-ready
+	// while startup key restores and per-key subscriptions are unfinished
+	// (SIGNER_READY_DEADLINE_SECONDS, default 180).
+	ReadyDeadlineSeconds int `yaml:"-"`
+	// VaultRefreshConcurrency bounds how many users' Vault token
+	// renew/restore work runs at once during startup and the hourly refresh
+	// (SIGNER_VAULT_REFRESH_CONCURRENCY, default 8).
+	VaultRefreshConcurrency int            `yaml:"-"`
+	PodIP                   string         `yaml:"-"`        // POD_IP (downward API); auto-detected when empty
+	Recovery                RecoveryConfig `yaml:"recovery"` // Gating for the unauthenticated account-recovery endpoints
 	// "Stay signed in": sealed copies of unlocked keys so a deploy doesn't lock
 	// users out (internal/seal).
 	StaySignedIn StaySignedInConfig `yaml:"stay_signed_in"`
@@ -450,6 +458,8 @@ func Load() (*Config, error) {
 	cfg.CallerLog = os.Getenv("SIGNER_CALLER_LOG") == "true"
 	cfg.OpenFrostMigrateB = os.Getenv("SIGNER_OPEN_FROST_MIGRATE_B") == "true"
 	cfg.ShutdownDrainSeconds = getEnvInt("SHUTDOWN_DRAIN_SECONDS", 10)
+	cfg.ReadyDeadlineSeconds = getEnvInt("SIGNER_READY_DEADLINE_SECONDS", 180)
+	cfg.VaultRefreshConcurrency = getEnvInt("SIGNER_VAULT_REFRESH_CONCURRENCY", 8)
 	cfg.PodIP = os.Getenv("POD_IP")
 	if ttlStr := os.Getenv("REQUEST_CLAIM_TTL_SECONDS"); ttlStr != "" {
 		ttl, err := strconv.Atoi(ttlStr)
