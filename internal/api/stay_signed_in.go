@@ -727,7 +727,7 @@ func (h *Handler) handleSessionRefresh(w http.ResponseWriter, r *http.Request) {
 		h.errorResponseCode(w, http.StatusConflict, "not_sliding", "this sign-in has a fixed lifetime; sign in again when it ends")
 		return
 	}
-	http.SetCookie(w, h.newAuthCookie(tok, exp))
+	h.renewAuthCookie(w, r, claims, tok, exp)
 	h.jsonResponse(w, http.StatusOK, map[string]any{"token": tok, "expires_at": exp})
 }
 
