@@ -28,3 +28,36 @@ describe('ApiClient errors', () => {
     expect(err.code).toBeUndefined();
   });
 });
+
+describe('ApiClient names the account it shows', () => {
+  afterEach(() => {
+    apiClient.setAccount(null);
+    apiClient.setOtherAccountHandler(() => {});
+  });
+
+  it('sends the account with every request, and none when nobody is shown', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response('[]', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    apiClient.setAccount('ann');
+    await apiClient.listKeys();
+    await apiClient.logout();
+    apiClient.setAccount(null);
+    await apiClient.listKeys();
+    const sent = fetchMock.mock.calls.map(
+      ([, init]) => (init.headers as Record<string, string>)['X-Cloistr-Account'],
+    );
+    expect(sent).toEqual(['ann', 'ann', undefined]);
+  });
+
+  it.each([
+    ['account_mismatch', 1],
+    ['account_required', 1],
+    ['key_locked', 0],
+  ])('on %s tells the page %i time(s)', async (code, times) => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'x', code }), { status: 409 })));
+    const taken = vi.fn();
+    apiClient.setOtherAccountHandler(taken);
+    await apiClient.createKey({ name: 'k' }).catch(() => {});
+    expect(taken).toHaveBeenCalledTimes(times);
+  });
+});

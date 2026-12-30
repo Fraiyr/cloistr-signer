@@ -252,8 +252,13 @@ func (s *Store) ExtendUserSession(ctx context.Context, id string, expiresAt time
 	if ttl <= 0 {
 		ttl = time.Minute
 	}
-	if err := s.rdb.Set(ctx, s.sessKey(id), data, ttl).Err(); err != nil {
+	// XX: a session signed out since the read must not come back.
+	ok, err := s.rdb.SetXX(ctx, s.sessKey(id), data, ttl).Result()
+	if err != nil {
 		return err
+	}
+	if !ok {
+		return storage.ErrSessionNotFound
 	}
 	if err := s.rdb.SAdd(ctx, s.userKey(sess.UserID), id).Err(); err != nil {
 		return err

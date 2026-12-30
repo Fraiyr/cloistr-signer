@@ -52,8 +52,23 @@ export class ApiRequestError extends Error {
 class ApiClient {
   private token: string | null = null;
 
+  // The account this page shows, sent with every request. The session cookie is
+  // shared by the whole browser, so it may be someone else's by now; the server
+  // refuses the request when it is.
+  private account: string | null = null;
+  private onOtherAccount: () => void = () => {};
+
   setToken(token: string | null) {
     this.token = token;
+  }
+
+  setAccount(userId: string | null) {
+    this.account = userId;
+  }
+
+  /** Called when the server says the session is not this page's account. */
+  setOtherAccountHandler(handler: () => void) {
+    this.onOtherAccount = handler;
   }
 
   private async fetch<T>(
@@ -69,6 +84,10 @@ class ApiClient {
       headers['Authorization'] = `Bearer ${this.token}`;
     }
 
+    if (this.account) {
+      headers['X-Cloistr-Account'] = this.account;
+    }
+
     const response = await fetch(`${API_BASE}${path}`, {
       ...options,
       headers,
@@ -79,6 +98,9 @@ class ApiClient {
       const error: ApiError = await response.json().catch(() => ({
         error: `HTTP ${response.status}: ${response.statusText}`,
       }));
+      if (error.code === 'account_mismatch' || error.code === 'account_required') {
+        this.onOtherAccount();
+      }
       throw new ApiRequestError(error.error, response.status, error.code);
     }
 

@@ -19,6 +19,7 @@ import {
   useCallback,
   useRef,
   useMemo,
+  Fragment,
   type ReactNode,
 } from 'react';
 // Import useNostrAuth from @cloistr/auth (the singleton peer), NOT from
@@ -27,6 +28,7 @@ import {
 // SharedAuthProvider populates (which uses the @cloistr/auth singleton) — the
 // mismatch threw "useNostrAuth must be used within an AuthProvider".
 import { useNostrAuth } from '@cloistr/auth';
+import { useQueryClient } from '@tanstack/react-query';
 import { KEEPALIVE_INTERVAL_MS } from '@cloistr/ui';
 import apiClient from '../api/client';
 import { runRefreshTick } from '../lib/sessionRefresh';
@@ -116,6 +118,13 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
   const [sessionMode, setSessionMode] = useState(false);
   // Resolver for an in-flight step-up (requireFullAuth) awaiting the login modal.
   const stepUpResolverRef = useRef<((ok: boolean) => void) | null>(null);
+  // The account on screen. Set together with `user`, before anything can send.
+  const shownAccountRef = useRef<string | null>(null);
+  // Someone else signed in in this browser: the page is taken down.
+  const [otherAccount, setOtherAccount] = useState(false);
+  // Bumped when a sign-in changes the person, to rebuild the page from nothing.
+  const [pageEpoch, setPageEpoch] = useState(0);
+  const queryClient = useQueryClient();
 
   // Nostr auth from SharedAuthProvider
   const { authState: nostrAuth } = useNostrAuth();
@@ -124,14 +133,44 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
   // Token management
   // ==========================================
 
+  const showAccount = useCallback((u: User | null) => {
+    shownAccountRef.current = u?.id ?? null;
+    apiClient.setAccount(u?.id ?? null);
+    setUser(u);
+  }, []);
+
+  useEffect(() => {
+    apiClient.setOtherAccountHandler(() => {
+      // What was typed or loaded goes with the page (a form may hold an nsec;
+      // the query client keeps the arguments of past mutations).
+      lockShareStorage();
+      queryClient.clear();
+      setOtherAccount(true);
+    });
+    return () => apiClient.setOtherAccountHandler(() => {});
+  }, [queryClient]);
+
   const saveAuthState = useCallback((newToken: string, expiresAt: string, newUser: User) => {
+    const shown = shownAccountRef.current;
+    const samePerson = shown === null || shown === newUser.id;
+    if (!samePerson) {
+      // "Sign in again" was answered by someone else: nothing the first person
+      // started or typed may carry over.
+      queryClient.clear();
+      setPageEpoch((n) => n + 1);
+    }
     localStorage.setItem(STORAGE_KEYS.TOKEN, newToken);
     localStorage.setItem(STORAGE_KEYS.TOKEN_EXPIRY, expiresAt);
     localStorage.setItem(STORAGE_KEYS.USER, JSON.stringify(newUser));
     setToken(newToken);
-    setUser(newUser);
+    setSessionMode(false);
     apiClient.setToken(newToken);
+    showAccount(newUser);
     setLoginModalOpen(false);
+    // Settle a waiting step-up here, not in an effect: the modal may report
+    // itself closed first, which would cancel it.
+    stepUpResolverRef.current?.(samePerson);
+    stepUpResolverRef.current = null;
     // The header's account menu needs the identity pubkey. A sign-in answer
     // that lacks it (older signer, or a sign-in method that does not send it)
     // is completed from users/me, which always reports it.
@@ -145,17 +184,18 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
         })
         .catch(() => {});
     }
-  }, []);
+  }, [queryClient, showAccount]);
 
   const clearAuthState = useCallback(() => {
     localStorage.removeItem(STORAGE_KEYS.TOKEN);
     localStorage.removeItem(STORAGE_KEYS.TOKEN_EXPIRY);
     localStorage.removeItem(STORAGE_KEYS.USER);
     setToken(null);
-    setUser(null);
+    showAccount(null);
     setSessionMode(false);
     apiClient.setToken(null);
-  }, []);
+    queryClient.clear(); // the next person must not see this one's data
+  }, [queryClient, showAccount]);
 
   // ==========================================
   // Auth methods
@@ -253,15 +293,6 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
     });
   }, [token, sessionMode]);
 
-  // Resolve an in-flight step-up once full auth is established (login sets a
-  // JWT and clears sessionMode).
-  useEffect(() => {
-    if (stepUpResolverRef.current && token && !sessionMode) {
-      stepUpResolverRef.current(true);
-      stepUpResolverRef.current = null;
-    }
-  }, [token, sessionMode]);
-
   const loginWithSession = useCallback(async (data: {
     token: string;
     expiresAt: string;
@@ -351,7 +382,7 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
           try {
             const currentUser = await apiClient.getMe();
             setToken(storedToken);
-            setUser(currentUser);
+            showAccount(currentUser);
             return;
           } catch {
             // Stored token invalid — fall through to the shared session probe.
@@ -368,7 +399,7 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
         try {
           apiClient.setToken(null);
           const sessionUser = await apiClient.getMe();
-          setUser(sessionUser);
+          showAccount(sessionUser);
           setSessionMode(true);
         } catch {
           // No shared session either — stay logged out (welcome screen).
@@ -379,7 +410,7 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
     };
 
     initAuth();
-  }, [clearAuthState]);
+  }, [clearAuthState, showAccount]);
 
   // ==========================================
   // Context value
@@ -421,8 +452,24 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
 
   return (
     <SignerAuthContext.Provider value={value}>
-      {children}
+      {otherAccount ? <OtherAccountNotice /> : <Fragment key={pageEpoch}>{children}</Fragment>}
     </SignerAuthContext.Provider>
+  );
+}
+
+function OtherAccountNotice() {
+  return (
+    <div className="loading-container" role="alert">
+      <div className="card" style={{ maxWidth: '420px', textAlign: 'center' }}>
+        <h1 className="card-title">Someone else signed in here</h1>
+        <p style={{ margin: '12px 0' }}>
+          This page belonged to another account. Nothing was saved, and what was typed is gone.
+        </p>
+        <button className="btn btn-primary" onClick={() => window.location.reload()}>
+          Reload
+        </button>
+      </div>
+    </div>
   );
 }
 
