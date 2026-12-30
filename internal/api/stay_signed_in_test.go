@@ -448,7 +448,7 @@ var _ = config.Config{}
 func (f *staySignedInFixture) me(t *testing.T, h *Handler, token string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/users/me", nil)
-	req.Header.Set("Authorization", "Bearer "+token)
+	req.AddCookie(&http.Cookie{Name: "auth_token", Value: token}) // as every Cloistr app does
 	rr := httptest.NewRecorder()
 	h.handleUserMe(rr, req)
 	return rr
