@@ -2520,6 +2520,14 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		stayResp.SplitHalf = ""
 	}
 
+	// The same identity users/me reports: the web app's header needs it at
+	// once to show the account menu. A lookup failure only leaves it out.
+	identity, err := h.identityPubkey(r.Context(), user.ID)
+	if err != nil {
+		slog.Warn("login: identity pubkey", "user_id", user.ID, "error", err)
+		identity = ""
+	}
+
 	h.jsonResponse(w, http.StatusOK, LoginResponse{
 		Token:     token,
 		ExpiresAt: expiresAt,
@@ -2527,6 +2535,7 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 			ID:         user.ID,
 			Username:   user.Username,
 			Email:      user.Email,
+			Pubkey:     identity,
 			MFAEnabled: user.MFAEnabled,
 			IsAdmin:    h.isAdminUser(user),
 			CreatedAt:  user.CreatedAt,
