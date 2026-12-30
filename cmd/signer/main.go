@@ -83,6 +83,18 @@ func main() {
 	}
 	defer store.Close()
 
+	// Connect links issued before secrets became short-lived (24 h) are cut
+	// to the current lifetime, so an old unused one cannot be redeemed later.
+	{
+		capCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if n, err := store.CapUnusedBunkerSecrets(capCtx, api.BunkerSecretLifetime); err != nil {
+			slog.Warn("capping unused bunker secrets failed", "error", err)
+		} else if n > 0 {
+			slog.Info("capped unused bunker secrets to the current lifetime", "count", n)
+		}
+		cancel()
+	}
+
 	// Route all outbound Nostr relay connections through Tor if configured.
 	// Uses process-wide HTTP_PROXY / HTTPS_PROXY / ALL_PROXY env vars,
 	// which coder/websocket (transitively via go-nostr) respects. This

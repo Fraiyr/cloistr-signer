@@ -4144,11 +4144,18 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 // Bunker URI endpoints
 
+// BunkerSecretLifetime is how long a connect link's one-time secret stays
+// usable. Whoever presents it first gets a full grant, so it is short: the
+// link is meant to be pasted into an app straight away.
+const BunkerSecretLifetime = 10 * time.Minute
+
 type BunkerConnectResponse struct {
-	BunkerURI    string   `json:"bunker_uri"`
-	SignerPubkey string   `json:"signer_pubkey"`
-	Relays       []string `json:"relays"`
-	Secret       string   `json:"secret,omitempty"`
+	// ExpiresAt is when the link stops working, if it has not been used.
+	ExpiresAt    time.Time `json:"expires_at"`
+	BunkerURI    string    `json:"bunker_uri"`
+	SignerPubkey string    `json:"signer_pubkey"`
+	Relays       []string  `json:"relays"`
+	Secret       string    `json:"secret,omitempty"`
 }
 
 func (h *Handler) handleBunkerConnect(w http.ResponseWriter, r *http.Request) {
@@ -4198,7 +4205,7 @@ func (h *Handler) handleBunkerConnect(w http.ResponseWriter, r *http.Request) {
 		ID:        generateID(),
 		KeyPubkey: key.Pubkey,
 		Secret:    secret,
-		ExpiresAt: time.Now().Add(24 * time.Hour), // Secret valid for 24 hours
+		ExpiresAt: time.Now().Add(BunkerSecretLifetime),
 		CreatedAt: time.Now(),
 	}
 	if err := h.storage.CreateBunkerSecret(r.Context(), bunkerSecret); err != nil {
@@ -4226,6 +4233,7 @@ func (h *Handler) handleBunkerConnect(w http.ResponseWriter, r *http.Request) {
 		SignerPubkey: key.Pubkey,
 		Relays:       relays,
 		Secret:       secret,
+		ExpiresAt:    bunkerSecret.ExpiresAt,
 	})
 }
 

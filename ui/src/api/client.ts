@@ -260,7 +260,7 @@ class ApiClient {
     return this.fetch(`/keys/${id}/primary`, { method: 'PUT' });
   }
 
-  async getBunkerUrl(id: string): Promise<{ bunker_uri: string; signer_pubkey: string; relays: string[]; secret?: string }> {
+  async getBunkerUrl(id: string): Promise<{ bunker_uri: string; signer_pubkey: string; relays: string[]; secret?: string; expires_at?: string }> {
     return this.fetch(`/bunker/${id}`);
   }
 

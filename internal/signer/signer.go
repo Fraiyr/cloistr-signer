@@ -878,42 +878,28 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 
 	// No permission - check for bunker secret on connect requests
 	// NIP-46 connect params: [pubkey, secret?]
-	if request.Method == "connect" && len(request.Params) >= 2 {
-		secret := request.Params[1]
-		if secret != "" {
-			// Validate the bunker secret
-			_, err := s.storage.ValidateBunkerSecret(ctx, targetPubkey, secret)
-			if err == nil {
-				// Valid secret - auto-approve and create persistent permission
-				slog.Info("auto-approving connect with valid bunker secret", "client", shorten.ID(clientPubkey))
-				fullPerm := &storage.Permission{
-					KeyID:      targetPubkey,
-					UserPubkey: clientPubkey,
-					Methods:    []string{"*"}, // Allow all methods
-				}
-				// Save the permission for future requests
-				if err := s.storage.SetPermission(ctx, fullPerm); err != nil {
-					slog.Error("failed to save permission from bunker secret", "error", err)
-				}
-				result, err := s.handleRequest(ctx, targetPubkey, privateKey, clientPubkey, request, fullPerm)
-				if err != nil {
-					slog.Error("request handling failed", "method", request.Method, "error", err)
-					s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, err.Error(), useNIP44)
-					return
-				}
-				// Update last used timestamp (async)
-				go func() {
-					defer safe.Recover("recording when a grant was used")
-					if err := s.storage.UpdatePermissionLastUsed(ctx, targetPubkey, clientPubkey); err != nil {
-						slog.Debug("failed to update last used timestamp", "error", err)
-					}
-				}()
-				s.sendResult(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, result, useNIP44)
-				return
-			}
-			// Invalid secret - log but continue to normal flow
-			slog.Warn("invalid bunker secret provided", "client", shorten.ID(clientPubkey))
+	if request.Method == "connect" && len(request.Params) >= 2 && request.Params[1] != "" {
+		fullPerm, refusal := s.redeemBunkerSecret(ctx, targetPubkey, clientPubkey, request.Params[1])
+		if refusal != "" {
+			slog.Warn("bunker secret refused", "client", shorten.ID(clientPubkey))
+			s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, refusal, useNIP44)
+			return
 		}
+		result, err := s.handleRequest(ctx, targetPubkey, privateKey, clientPubkey, request, fullPerm)
+		if err != nil {
+			slog.Error("request handling failed", "method", request.Method, "error", err)
+			s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, err.Error(), useNIP44)
+			return
+		}
+		// Update last used timestamp (async)
+		go func() {
+			defer safe.Recover("recording when a grant was used")
+			if err := s.storage.UpdatePermissionLastUsed(ctx, targetPubkey, clientPubkey); err != nil {
+				slog.Debug("failed to update last used timestamp", "error", err)
+			}
+		}()
+		s.sendResult(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, result, useNIP44)
+		return
 	}
 
 	// No permission and no valid bunker secret: refuse. The old path minted a
@@ -999,6 +985,30 @@ func (s *Signer) isMethodAllowed(perm *storage.Permission, method string) bool {
 		}
 	}
 	return false
+}
+
+// BunkerSecretRefusal is what an app hears when it connects with a link whose
+// secret is unknown, already used or past its lifetime.
+const BunkerSecretRefusal = "This link has expired, make a new one"
+
+// redeemBunkerSecret spends a connect link's one-time secret. On success it
+// saves and returns a full grant for the client that presented it; otherwise
+// it returns the refusal to send. Only the first presenter wins (the storage
+// claims the secret atomically).
+func (s *Signer) redeemBunkerSecret(ctx context.Context, targetPubkey, clientPubkey, secret string) (*storage.Permission, string) {
+	if _, err := s.storage.ValidateBunkerSecret(ctx, targetPubkey, secret); err != nil {
+		return nil, BunkerSecretRefusal
+	}
+	slog.Info("auto-approving connect with valid bunker secret", "client", shorten.ID(clientPubkey))
+	fullPerm := &storage.Permission{
+		KeyID:      targetPubkey,
+		UserPubkey: clientPubkey,
+		Methods:    []string{"*"}, // Allow all methods
+	}
+	if err := s.storage.SetPermission(ctx, fullPerm); err != nil {
+		slog.Error("failed to save permission from bunker secret", "error", err)
+	}
+	return fullPerm, ""
 }
 
 // shouldRequireApproval determines if manual approval is needed for a request.
