@@ -4,9 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"errors"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -333,6 +333,7 @@ func (ps *PostgresStorage) migrate() error {
 	ALTER TABLE signer_web_sessions ADD COLUMN IF NOT EXISTS last_activity TIMESTAMPTZ;
 	-- Add vault_token column for per-user Vault encryption (encrypted at rest)
 	ALTER TABLE signer_web_sessions ADD COLUMN IF NOT EXISTS vault_token TEXT;
+	ALTER TABLE signer_web_sessions ADD COLUMN IF NOT EXISTS vault_token_dead_at TIMESTAMPTZ;
 
 	-- P4d: vault_token on NIP-46 sessions (populated at web-UI connect
 	-- time), required for FROST-key cosign dispatch. NULL for
@@ -1848,11 +1849,11 @@ func (ps *PostgresStorage) CreateUserSession(ctx context.Context, session *UserS
 func (ps *PostgresStorage) GetUserSession(ctx context.Context, id string) (*UserSession, error) {
 	session := &UserSession{}
 	var tokenHash, vaultToken, userAgent, ipAddress sql.NullString
-	var lastActivity sql.NullTime
+	var lastActivity, vaultDeadAt sql.NullTime
 	err := ps.db.QueryRowContext(ctx, `
-		SELECT id, user_id, token_hash, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at
+		SELECT id, user_id, token_hash, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at, vault_token_dead_at
 		FROM signer_web_sessions WHERE id = $1 AND expires_at > NOW()`, id).
-		Scan(&session.ID, &session.UserID, &tokenHash, &vaultToken, &userAgent, &ipAddress, &session.RememberDevice, &lastActivity, &session.ExpiresAt, &session.CreatedAt)
+		Scan(&session.ID, &session.UserID, &tokenHash, &vaultToken, &userAgent, &ipAddress, &session.RememberDevice, &lastActivity, &session.ExpiresAt, &session.CreatedAt, &vaultDeadAt)
 	if err == sql.ErrNoRows {
 		return nil, ErrSessionNotFound
 	}
@@ -1875,12 +1876,15 @@ func (ps *PostgresStorage) GetUserSession(ctx context.Context, id string) (*User
 	if lastActivity.Valid {
 		session.LastActivity = &lastActivity.Time
 	}
+	if vaultDeadAt.Valid {
+		session.VaultTokenDeadAt = &vaultDeadAt.Time
+	}
 	return session, nil
 }
 
 func (ps *PostgresStorage) ListUserSessions(ctx context.Context, userID string) ([]*UserSession, error) {
 	rows, err := ps.db.QueryContext(ctx, `
-		SELECT id, user_id, token_hash, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at
+		SELECT id, user_id, token_hash, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at, vault_token_dead_at
 		FROM signer_web_sessions WHERE user_id = $1 AND expires_at > NOW()
 		ORDER BY created_at DESC`, userID)
 	if err != nil {
@@ -1892,8 +1896,8 @@ func (ps *PostgresStorage) ListUserSessions(ctx context.Context, userID string) 
 	for rows.Next() {
 		session := &UserSession{}
 		var tokenHash, vaultToken, userAgent, ipAddress sql.NullString
-		var lastActivity sql.NullTime
-		if err := rows.Scan(&session.ID, &session.UserID, &tokenHash, &vaultToken, &userAgent, &ipAddress, &session.RememberDevice, &lastActivity, &session.ExpiresAt, &session.CreatedAt); err != nil {
+		var lastActivity, vaultDeadAt sql.NullTime
+		if err := rows.Scan(&session.ID, &session.UserID, &tokenHash, &vaultToken, &userAgent, &ipAddress, &session.RememberDevice, &lastActivity, &session.ExpiresAt, &session.CreatedAt, &vaultDeadAt); err != nil {
 			return nil, err
 		}
 		if tokenHash.Valid {
@@ -1910,6 +1914,9 @@ func (ps *PostgresStorage) ListUserSessions(ctx context.Context, userID string) 
 		}
 		if lastActivity.Valid {
 			session.LastActivity = &lastActivity.Time
+		}
+		if vaultDeadAt.Valid {
+			session.VaultTokenDeadAt = &vaultDeadAt.Time
 		}
 		sessions = append(sessions, session)
 	}
@@ -1982,6 +1989,22 @@ func (ps *PostgresStorage) UpdateUserSessionVaultToken(ctx context.Context, id, 
 	return nil
 }
 
+func (ps *PostgresStorage) MarkUserSessionVaultDead(ctx context.Context, id string) error {
+	result, err := ps.db.ExecContext(ctx, `
+		UPDATE signer_web_sessions SET vault_token_dead_at = NOW() WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
 func (ps *PostgresStorage) DeleteUserSession(ctx context.Context, id string) error {
 	_, err := ps.db.ExecContext(ctx, `DELETE FROM signer_web_sessions WHERE id = $1`, id)
 	return err
@@ -1993,7 +2016,9 @@ func (ps *PostgresStorage) DeleteUserSessions(ctx context.Context, userID string
 }
 
 func (ps *PostgresStorage) CleanExpiredUserSessions(ctx context.Context) error {
-	_, err := ps.db.ExecContext(ctx, `DELETE FROM signer_web_sessions WHERE expires_at < NOW()`)
+	_, err := ps.db.ExecContext(ctx, `
+		DELETE FROM signer_web_sessions
+		WHERE expires_at < NOW() OR (vault_token_dead_at IS NOT NULL AND vault_token_dead_at < NOW() - INTERVAL '24 hours')`)
 	return err
 }
 

@@ -123,7 +123,8 @@ func (ss *SQLiteStorage) initSchema() error {
 		remember_device INTEGER NOT NULL DEFAULT 0,
 		last_activity TEXT,
 		expires_at TEXT NOT NULL,
-		created_at TEXT NOT NULL DEFAULT (datetime('now'))
+		created_at TEXT NOT NULL DEFAULT (datetime('now')),
+		vault_token_dead_at TEXT
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_signer_web_sessions_user ON signer_web_sessions(user_id);
@@ -1654,14 +1655,14 @@ func (ss *SQLiteStorage) CreateUserSession(ctx context.Context, session *UserSes
 
 func (ss *SQLiteStorage) GetUserSession(ctx context.Context, id string) (*UserSession, error) {
 	session := &UserSession{}
-	var vaultToken, lastActivity, expiresAt, createdAt sql.NullString
+	var vaultToken, lastActivity, expiresAt, createdAt, vaultDeadAt sql.NullString
 	var rememberDevice int
 
 	err := ss.db.QueryRowContext(ctx, `
-		SELECT id, user_id, token, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at
+		SELECT id, user_id, token, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at, vault_token_dead_at
 		FROM signer_web_sessions WHERE id = ?`, id).
 		Scan(&session.ID, &session.UserID, &session.Token, &vaultToken,
-			&session.UserAgent, &session.IPAddress, &rememberDevice, &lastActivity, &expiresAt, &createdAt)
+			&session.UserAgent, &session.IPAddress, &rememberDevice, &lastActivity, &expiresAt, &createdAt, &vaultDeadAt)
 	if err == sql.ErrNoRows {
 		return nil, ErrSessionNotFound
 	}
@@ -1683,6 +1684,10 @@ func (ss *SQLiteStorage) GetUserSession(ctx context.Context, id string) (*UserSe
 	if createdAt.Valid {
 		session.CreatedAt = parseTime(createdAt.String)
 	}
+	if vaultDeadAt.Valid {
+		t := parseTime(vaultDeadAt.String)
+		session.VaultTokenDeadAt = &t
+	}
 
 	if time.Now().After(session.ExpiresAt) {
 		return nil, ErrSessionNotFound
@@ -1694,7 +1699,7 @@ func (ss *SQLiteStorage) GetUserSession(ctx context.Context, id string) (*UserSe
 func (ss *SQLiteStorage) ListUserSessions(ctx context.Context, userID string) ([]*UserSession, error) {
 	now := time.Now()
 	rows, err := ss.db.QueryContext(ctx, `
-		SELECT id, user_id, token, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at
+		SELECT id, user_id, token, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at, vault_token_dead_at
 		FROM signer_web_sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC`,
 		userID, formatTime(now))
 	if err != nil {
@@ -1705,11 +1710,11 @@ func (ss *SQLiteStorage) ListUserSessions(ctx context.Context, userID string) ([
 	var sessions []*UserSession
 	for rows.Next() {
 		session := &UserSession{}
-		var vaultToken, lastActivity, expiresAt, createdAt sql.NullString
+		var vaultToken, lastActivity, expiresAt, createdAt, vaultDeadAt sql.NullString
 		var rememberDevice int
 
 		if err := rows.Scan(&session.ID, &session.UserID, &session.Token, &vaultToken,
-			&session.UserAgent, &session.IPAddress, &rememberDevice, &lastActivity, &expiresAt, &createdAt); err != nil {
+			&session.UserAgent, &session.IPAddress, &rememberDevice, &lastActivity, &expiresAt, &createdAt, &vaultDeadAt); err != nil {
 			return nil, err
 		}
 
@@ -1726,6 +1731,10 @@ func (ss *SQLiteStorage) ListUserSessions(ctx context.Context, userID string) ([
 		}
 		if createdAt.Valid {
 			session.CreatedAt = parseTime(createdAt.String)
+		}
+		if vaultDeadAt.Valid {
+			t := parseTime(vaultDeadAt.String)
+			session.VaultTokenDeadAt = &t
 		}
 
 		sessions = append(sessions, session)
@@ -3204,8 +3213,18 @@ func (ss *SQLiteStorage) UpdateUserSessionVaultToken(ctx context.Context, id, va
 	return err
 }
 
+func (ss *SQLiteStorage) MarkUserSessionVaultDead(ctx context.Context, id string) error {
+	_, err := ss.db.ExecContext(ctx, `
+		UPDATE signer_web_sessions SET vault_token_dead_at = ? WHERE id = ?`, formatTime(time.Now()), id)
+	return err
+}
+
 func (ss *SQLiteStorage) CleanExpiredUserSessions(ctx context.Context) error {
-	_, err := ss.db.ExecContext(ctx, `DELETE FROM signer_web_sessions WHERE expires_at < ?`, formatTime(time.Now()))
+	now := time.Now()
+	_, err := ss.db.ExecContext(ctx, `
+		DELETE FROM signer_web_sessions
+		WHERE expires_at < ? OR (vault_token_dead_at IS NOT NULL AND vault_token_dead_at < ?)`,
+		formatTime(now), formatTime(now.Add(-vaultDeadSessionGrace)))
 	return err
 }
 

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -586,6 +587,13 @@ func (h *Handler) handleReady(w http.ResponseWriter, r *http.Request) {
 	if len(relays) == 0 {
 		h.jsonResponse(w, http.StatusServiceUnavailable, HealthResponse{
 			Status:    "not ready - no relay connections",
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+		})
+		return
+	}
+	if !h.signer.IsReady() {
+		h.jsonResponse(w, http.StatusServiceUnavailable, HealthResponse{
+			Status:    "not ready - key subscriptions still starting",
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 		})
 		return
@@ -3844,49 +3852,70 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 		return
 	}
 
-	var migrated, renewed, expired, failed int
+	var migrated, renewed, expired, failed, skippedDead int32
+	sem := make(chan struct{}, h.vaultRefreshConcurrency())
+	var wg sync.WaitGroup
 	for _, user := range users {
-		// Migrate the role first so the NEXT token this user is issued is
-		// periodic. Existing tokens keep the ceiling they were minted with.
-		changed, err := h.vaultClient.EnsureUserpassPeriodic(ctx, user.ID)
-		if err != nil {
-			slog.Warn("userpass periodic migration failed", "user_id", user.ID, "error", err)
-		} else if changed {
-			migrated++
-			slog.Info("userpass role migrated to periodic token", "user_id", user.ID)
-		}
+		user := user
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
 
-		sessions, err := h.storage.ListUserSessions(ctx, user.ID)
-		if err != nil {
-			slog.Warn("user vault token refresh: failed to list sessions", "user_id", user.ID, "error", err)
-			continue
-		}
-
-		// Several live sessions can carry the same token; renew each distinct
-		// one once rather than per session.
-		seen := make(map[string]bool, len(sessions))
-		for _, sess := range sessions {
-			if sess.VaultToken == "" || seen[sess.VaultToken] {
-				continue
-			}
-			seen[sess.VaultToken] = true
-
-			lease, err := h.vaultClient.RenewToken(ctx, sess.VaultToken)
+			// Migrate the role first so the NEXT token this user is issued is
+			// periodic. Existing tokens keep the ceiling they were minted with.
+			changed, err := h.vaultClient.EnsureUserpassPeriodic(ctx, user.ID)
 			if err != nil {
-				if isVaultForbidden(err) {
-					expired++
-					slog.Warn("user vault token has expired and cannot be renewed; user must log in again to restore signing",
-						"user_id", user.ID, "session_id", sess.ID)
-				} else {
-					failed++
-					slog.Warn("user vault token renewal failed", "user_id", user.ID, "session_id", sess.ID, "error", err)
-				}
-				continue
+				slog.Warn("userpass periodic migration failed", "user_id", user.ID, "error", err)
+			} else if changed {
+				atomic.AddInt32(&migrated, 1)
+				slog.Info("userpass role migrated to periodic token", "user_id", user.ID)
 			}
-			renewed++
-			slog.Debug("user vault token renewed", "user_id", user.ID, "session_id", sess.ID, "lease_seconds", lease)
-		}
+
+			// ListUserSessions already excludes expired sessions, so no Vault
+			// call is ever made for one.
+			sessions, err := h.storage.ListUserSessions(ctx, user.ID)
+			if err != nil {
+				slog.Warn("user vault token refresh: failed to list sessions", "user_id", user.ID, "error", err)
+				return
+			}
+
+			// Several live sessions can carry the same token; renew each distinct
+			// one once rather than per session.
+			seen := make(map[string]bool, len(sessions))
+			for _, sess := range sessions {
+				if sess.VaultToken == "" || seen[sess.VaultToken] {
+					continue
+				}
+				seen[sess.VaultToken] = true
+
+				if sess.VaultTokenDeadAt != nil {
+					atomic.AddInt32(&skippedDead, 1)
+					continue
+				}
+
+				lease, err := h.vaultClient.RenewToken(ctx, sess.VaultToken)
+				if err != nil {
+					if isVaultForbidden(err) {
+						atomic.AddInt32(&expired, 1)
+						slog.Warn("user vault token has expired and cannot be renewed; user must log in again to restore signing",
+							"user_id", user.ID, "session_id", sess.ID)
+						if markErr := h.storage.MarkUserSessionVaultDead(ctx, sess.ID); markErr != nil {
+							slog.Warn("failed to mark session's vault token dead", "user_id", user.ID, "session_id", sess.ID, "error", markErr)
+						}
+					} else {
+						atomic.AddInt32(&failed, 1)
+						slog.Warn("user vault token renewal failed", "user_id", user.ID, "session_id", sess.ID, "error", err)
+					}
+					continue
+				}
+				atomic.AddInt32(&renewed, 1)
+				slog.Debug("user vault token renewed", "user_id", user.ID, "session_id", sess.ID, "lease_seconds", lease)
+			}
+		}()
 	}
+	wg.Wait()
 
 	slog.Info("user vault token refresh complete",
 		"users", len(users),
@@ -3894,7 +3923,17 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 		"tokens_renewed", renewed,
 		"tokens_expired", expired,
 		"renew_failures", failed,
+		"skipped_dead", skippedDead,
 	)
+}
+
+// vaultRefreshConcurrency is how many users' Vault work runs at once, in case
+// of a zero/unset config (e.g. a test building a Handler directly).
+func (h *Handler) vaultRefreshConcurrency() int {
+	if h.config == nil || h.config.VaultRefreshConcurrency <= 0 {
+		return 8
+	}
+	return h.config.VaultRefreshConcurrency
 }
 
 // RestoreVaultKeysOnStartup walks every user, picks their most recent active
@@ -3919,34 +3958,45 @@ func (h *Handler) RestoreVaultKeysOnStartup(ctx context.Context) {
 		return
 	}
 
-	usersRestored := 0
-	keysRestored := 0
+	var usersRestored, keysRestored int32
+	sem := make(chan struct{}, h.vaultRefreshConcurrency())
+	var wg sync.WaitGroup
 	for _, user := range users {
-		sessions, err := h.storage.ListUserSessions(ctx, user.ID)
-		if err != nil {
-			slog.Warn("startup vault restore: failed to list sessions", "user_id", user.ID, "error", err)
-			continue
-		}
+		user := user
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
 
-		// Sessions come back ordered by created_at DESC and filtered to
-		// non-expired. Pick the newest one that actually has a Vault token.
-		var vaultToken string
-		for _, sess := range sessions {
-			if sess.VaultToken != "" {
-				vaultToken = sess.VaultToken
-				break
+			sessions, err := h.storage.ListUserSessions(ctx, user.ID)
+			if err != nil {
+				slog.Warn("startup vault restore: failed to list sessions", "user_id", user.ID, "error", err)
+				return
 			}
-		}
-		if vaultToken == "" {
-			continue
-		}
 
-		loaded := h.loadUserVaultKeysCount(ctx, user.ID, vaultToken)
-		if loaded > 0 {
-			usersRestored++
-			keysRestored += loaded
-		}
+			// Sessions come back ordered by created_at DESC and filtered to
+			// non-expired. Pick the newest one that has a Vault token and
+			// whose token hasn't already been marked unrenewable.
+			var vaultToken string
+			for _, sess := range sessions {
+				if sess.VaultToken != "" && sess.VaultTokenDeadAt == nil {
+					vaultToken = sess.VaultToken
+					break
+				}
+			}
+			if vaultToken == "" {
+				return
+			}
+
+			loaded := h.loadUserVaultKeysCount(ctx, user.ID, vaultToken)
+			if loaded > 0 {
+				atomic.AddInt32(&usersRestored, 1)
+				atomic.AddInt32(&keysRestored, int32(loaded))
+			}
+		}()
 	}
+	wg.Wait()
 
 	slog.Info("startup vault restore complete",
 		"users_restored", usersRestored,

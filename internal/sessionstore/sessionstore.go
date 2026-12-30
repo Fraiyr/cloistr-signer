@@ -73,6 +73,7 @@ type sessionRecord struct {
 	LastActivity         *time.Time `json:"last_activity"`
 	ExpiresAt            time.Time  `json:"expires_at"`
 	CreatedAt            time.Time  `json:"created_at"`
+	VaultTokenDeadAt     *time.Time `json:"vault_token_dead_at,omitempty"`
 }
 
 // toRecord captures every field, including the ones the storage struct marks
@@ -83,6 +84,7 @@ func toRecord(s *storage.UserSession) sessionRecord {
 		CosignListenerPubkey: s.CosignListenerPubkey, UserAgent: s.UserAgent,
 		IPAddress: s.IPAddress, RememberDevice: s.RememberDevice,
 		LastActivity: s.LastActivity, ExpiresAt: s.ExpiresAt, CreatedAt: s.CreatedAt,
+		VaultTokenDeadAt: s.VaultTokenDeadAt,
 	}
 }
 
@@ -92,6 +94,7 @@ func (r *sessionRecord) toSession() *storage.UserSession {
 		CosignListenerPubkey: r.CosignListenerPubkey, UserAgent: r.UserAgent,
 		IPAddress: r.IPAddress, RememberDevice: r.RememberDevice,
 		LastActivity: r.LastActivity, ExpiresAt: r.ExpiresAt, CreatedAt: r.CreatedAt,
+		VaultTokenDeadAt: r.VaultTokenDeadAt,
 	}
 }
 
@@ -286,6 +289,16 @@ func (s *Store) UpdateUserSessionVaultToken(ctx context.Context, id, vaultToken 
 	})
 }
 
+// MarkUserSessionVaultDead records that this session's Vault token cannot be
+// renewed, so later refresh passes skip it. The session itself is left to
+// expire by its existing TTL; see CleanExpiredUserSessions below.
+func (s *Store) MarkUserSessionVaultDead(ctx context.Context, id string) error {
+	return s.mutate(ctx, id, func(sess *storage.UserSession) {
+		now := time.Now()
+		sess.VaultTokenDeadAt = &now
+	})
+}
+
 func (s *Store) DeleteUserSession(ctx context.Context, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
@@ -321,8 +334,11 @@ func (s *Store) DeleteUserSessions(ctx context.Context, userID string) error {
 	return err
 }
 
-// CleanExpiredUserSessions is a no-op: Dragonfly expires session keys via TTL.
-// Stale entries left in a user index set are pruned lazily by ListUserSessions.
+// CleanExpiredUserSessions is a no-op: Dragonfly expires session keys via TTL,
+// including ones MarkUserSessionVaultDead marked -- there is no separate grace
+// window here as there is for the SQL backends, since the key's own TTL
+// already bounds how long a vault-dead session can live. Stale entries left in
+// a user index set are pruned lazily by ListUserSessions.
 func (s *Store) CleanExpiredUserSessions(ctx context.Context) error {
 	return nil
 }
