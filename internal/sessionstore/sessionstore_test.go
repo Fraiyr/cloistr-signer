@@ -231,3 +231,39 @@ func TestUserIndexOutlivesSlidingSession(t *testing.T) {
 		t.Fatal("sign-out everywhere missed the sliding session")
 	}
 }
+
+// The Vault marks survive storage, belong to one token, and an update of a
+// session that was signed out meanwhile does not bring it back.
+func TestVaultMarks(t *testing.T) {
+	s, mr := newTestStore(t)
+	ctx := context.Background()
+	in := sampleSession()
+	if err := s.CreateUserSession(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	end := time.Now().Add(time.Hour)
+	for _, tok := range []string{"another", in.VaultToken} {
+		if err := s.SetUserSessionVaultLeaseEnd(ctx, in.ID, tok, end); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkUserSessionVaultDead(ctx, in.ID, tok); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.GetUserSession(ctx, in.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := tok == in.VaultToken
+		if (got.VaultTokenDeadAt != nil) != want || (got.VaultTokenLeaseEnd != nil) != want {
+			t.Errorf("token %q: dead %v, lease end %v, want set = %v", tok, got.VaultTokenDeadAt, got.VaultTokenLeaseEnd, want)
+		}
+	}
+
+	err := s.mutate(ctx, in.ID, func(*storage.UserSession) { mr.Del(s.sessKey(in.ID)) })
+	if err != storage.ErrSessionNotFound {
+		t.Errorf("update of a signed-out session: %v, want ErrSessionNotFound", err)
+	}
+	if mr.Exists(s.sessKey(in.ID)) {
+		t.Error("a signed-out session came back")
+	}
+}

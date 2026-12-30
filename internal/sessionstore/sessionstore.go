@@ -74,6 +74,7 @@ type sessionRecord struct {
 	ExpiresAt            time.Time  `json:"expires_at"`
 	CreatedAt            time.Time  `json:"created_at"`
 	VaultTokenDeadAt     *time.Time `json:"vault_token_dead_at,omitempty"`
+	VaultTokenLeaseEnd   *time.Time `json:"vault_token_lease_end,omitempty"`
 }
 
 // toRecord captures every field, including the ones the storage struct marks
@@ -84,7 +85,7 @@ func toRecord(s *storage.UserSession) sessionRecord {
 		CosignListenerPubkey: s.CosignListenerPubkey, UserAgent: s.UserAgent,
 		IPAddress: s.IPAddress, RememberDevice: s.RememberDevice,
 		LastActivity: s.LastActivity, ExpiresAt: s.ExpiresAt, CreatedAt: s.CreatedAt,
-		VaultTokenDeadAt: s.VaultTokenDeadAt,
+		VaultTokenDeadAt: s.VaultTokenDeadAt, VaultTokenLeaseEnd: s.VaultTokenLeaseEnd,
 	}
 }
 
@@ -94,7 +95,7 @@ func (r *sessionRecord) toSession() *storage.UserSession {
 		CosignListenerPubkey: r.CosignListenerPubkey, UserAgent: r.UserAgent,
 		IPAddress: r.IPAddress, RememberDevice: r.RememberDevice,
 		LastActivity: r.LastActivity, ExpiresAt: r.ExpiresAt, CreatedAt: r.CreatedAt,
-		VaultTokenDeadAt: r.VaultTokenDeadAt,
+		VaultTokenDeadAt: r.VaultTokenDeadAt, VaultTokenLeaseEnd: r.VaultTokenLeaseEnd,
 	}
 }
 
@@ -228,8 +229,16 @@ func (s *Store) mutate(ctx context.Context, id string, fn func(*storage.UserSess
 	if err != nil {
 		return fmt.Errorf("marshal session: %w", err)
 	}
-	// KeepTTL leaves the existing expiry untouched.
-	return s.rdb.Set(ctx, s.sessKey(id), data, redis.KeepTTL).Err()
+	// KeepTTL leaves the existing expiry untouched. XX: a session signed out
+	// since the read must not come back, least of all without an expiry.
+	ok, err := s.rdb.SetXX(ctx, s.sessKey(id), data, redis.KeepTTL).Result()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return storage.ErrSessionNotFound
+	}
+	return nil
 }
 
 // ExtendUserSession moves a session's expiry and its key's TTL (sliding sessions).
@@ -287,6 +296,16 @@ func (s *Store) UpdateUserSessionVaultToken(ctx context.Context, id, vaultToken 
 	return s.mutate(ctx, id, func(sess *storage.UserSession) {
 		sess.VaultToken = vaultToken
 		sess.VaultTokenDeadAt = nil
+		sess.VaultTokenLeaseEnd = nil
+	})
+}
+
+// SetUserSessionVaultLeaseEnd: see storage.Storage.
+func (s *Store) SetUserSessionVaultLeaseEnd(ctx context.Context, id, vaultToken string, end time.Time) error {
+	return s.mutate(ctx, id, func(sess *storage.UserSession) {
+		if sess.VaultToken == vaultToken {
+			sess.VaultTokenLeaseEnd = &end
+		}
 	})
 }
 

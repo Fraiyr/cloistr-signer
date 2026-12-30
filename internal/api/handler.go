@@ -3852,7 +3852,7 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 		return
 	}
 
-	var migrated, renewed, expired, failed, skippedDead int32
+	var migrated, renewed, expired, refusedEarly, failed, skippedDead int32
 	sem := make(chan struct{}, h.vaultRefreshConcurrency())
 	var wg sync.WaitGroup
 	for _, user := range users {
@@ -3899,18 +3899,9 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 				if err != nil {
 					if isVaultForbidden(err) {
 						atomic.AddInt32(&expired, 1)
+						h.noteVaultRefusal(ctx, sess, sessions, &refusedEarly)
 						slog.Warn("user vault token has expired and cannot be renewed; user must log in again to restore signing",
 							"user_id", user.ID, "session_id", sess.ID)
-						// Every session holding this token, or a restore would pick
-						// the next one and try the same dead token.
-						for _, other := range sessions {
-							if other.VaultToken != sess.VaultToken {
-								continue
-							}
-							if markErr := h.storage.MarkUserSessionVaultDead(ctx, other.ID, other.VaultToken); markErr != nil {
-								slog.Warn("failed to mark session's vault token dead", "user_id", user.ID, "session_id", other.ID, "error", markErr)
-							}
-						}
 					} else {
 						atomic.AddInt32(&failed, 1)
 						slog.Warn("user vault token renewal failed", "user_id", user.ID, "session_id", sess.ID, "error", err)
@@ -3918,20 +3909,75 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 					continue
 				}
 				atomic.AddInt32(&renewed, 1)
+				if lease > 0 {
+					h.recordVaultLeaseEnd(ctx, sess.VaultToken, sessions, time.Now().Add(time.Duration(lease)*time.Second))
+				}
 				slog.Debug("user vault token renewed", "user_id", user.ID, "session_id", sess.ID, "lease_seconds", lease)
 			}
 		}()
 	}
 	wg.Wait()
 
+	if tried := renewed + expired + failed; refusedEarly > 20 && refusedEarly*2 > tried {
+		slog.Error("vault refuses most user tokens that should still be valid; suspect Vault, not the tokens",
+			"refused_early", refusedEarly, "tried", tried)
+	}
 	slog.Info("user vault token refresh complete",
 		"users", len(users),
 		"roles_migrated", migrated,
 		"tokens_renewed", renewed,
 		"tokens_expired", expired,
+		"refused_early", refusedEarly,
 		"renew_failures", failed,
 		"skipped_dead", skippedDead,
 	)
+}
+
+const (
+	// maxUserTokenLease is the longest a user's Vault token can live without a
+	// successful renewal: 24h today, 72h for roles from before periodic tokens.
+	maxUserTokenLease = 72 * time.Hour
+	// vaultLeaseGrace allows for clock differences with Vault.
+	vaultLeaseGrace = time.Hour
+)
+
+// noteVaultRefusal handles a 403 on renewing sess's token. A 403 alone proves
+// nothing: a policy error or a Vault restore refuses live tokens too, and a
+// token marked dead is not tried again, which would keep that person's keys out
+// of every later start. So a token is marked only if refused after its lease
+// ended. If the end is unknown, the longest possible one is recorded now, and a
+// refusal after that marks it.
+func (h *Handler) noteVaultRefusal(ctx context.Context, sess *storage.UserSession, sessions []*storage.UserSession, early *int32) {
+	now := time.Now()
+	switch end := sess.VaultTokenLeaseEnd; {
+	case end == nil:
+		h.recordVaultLeaseEnd(ctx, sess.VaultToken, sessions, now.Add(maxUserTokenLease))
+	case now.After(end.Add(vaultLeaseGrace)):
+		// Every session holding this token, or a restore would pick the next
+		// one and try the same dead token.
+		for _, other := range sessions {
+			if other.VaultToken != sess.VaultToken {
+				continue
+			}
+			if err := h.storage.MarkUserSessionVaultDead(ctx, other.ID, other.VaultToken); err != nil {
+				slog.Warn("failed to mark session's vault token dead", "user_id", other.UserID, "session_id", other.ID, "error", err)
+			}
+		}
+	default:
+		atomic.AddInt32(early, 1)
+	}
+}
+
+// recordVaultLeaseEnd stores when token's lease ends on every session holding it.
+func (h *Handler) recordVaultLeaseEnd(ctx context.Context, token string, sessions []*storage.UserSession, end time.Time) {
+	for _, s := range sessions {
+		if s.VaultToken != token {
+			continue
+		}
+		if err := h.storage.SetUserSessionVaultLeaseEnd(ctx, s.ID, token, end); err != nil {
+			slog.Warn("failed to record vault token lease end", "user_id", s.UserID, "session_id", s.ID, "error", err)
+		}
+	}
 }
 
 // vaultRefreshConcurrency is how many users' Vault work runs at once, in case

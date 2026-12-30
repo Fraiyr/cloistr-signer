@@ -326,10 +326,10 @@ type UserSession struct {
 	LastActivity         *time.Time `json:"last_activity,omitempty"` // Last request time for inactivity tracking
 	ExpiresAt            time.Time  `json:"expires_at"`              // Absolute expiry (30 days for remember, or max session length)
 	CreatedAt            time.Time  `json:"created_at"`
-	// VaultTokenDeadAt is set once a renew attempt fails as unrenewable (Vault
-	// 403, see isVaultForbidden), so later refresh passes skip calling Vault
-	// again for this session. Nil while the token is still live or merely had
-	// a transient renewal failure.
+	// VaultTokenLeaseEnd is when VaultToken ends unless renewed; nil if unknown.
+	VaultTokenLeaseEnd *time.Time `json:"vault_token_lease_end,omitempty"`
+	// VaultTokenDeadAt is set once Vault refuses the token after its lease
+	// ended, so later refresh passes skip it.
 	VaultTokenDeadAt *time.Time `json:"vault_token_dead_at,omitempty"`
 }
 
@@ -661,11 +661,12 @@ type Storage interface {
 	// response is issued before Vault userpass finishes, so the session starts
 	// with an empty VaultToken and this method fills it in when Vault answers.
 	UpdateUserSessionVaultToken(ctx context.Context, id, vaultToken string) error
-	// MarkUserSessionVaultDead records that vaultToken, held by this session,
-	// can no longer be renewed (Vault 403), so later passes skip it. It does
+	// SetUserSessionVaultLeaseEnd records when vaultToken's lease ends, and
+	// MarkUserSessionVaultDead that it is dead, so later passes skip it. Both do
 	// nothing if the session holds another token by now. A new token
-	// (UpdateUserSessionVaultToken) clears the mark. The session itself lives on:
+	// (UpdateUserSessionVaultToken) clears both. The session itself lives on:
 	// it may still sign through a "stay signed in" seal.
+	SetUserSessionVaultLeaseEnd(ctx context.Context, id, vaultToken string, end time.Time) error
 	MarkUserSessionVaultDead(ctx context.Context, id, vaultToken string) error
 	DeleteUserSession(ctx context.Context, id string) error
 	DeleteUserSessions(ctx context.Context, userID string) error
@@ -1981,6 +1982,21 @@ func (m *MemoryStorage) UpdateUserSessionVaultToken(ctx context.Context, id, vau
 
 	session.VaultToken = vaultToken
 	session.VaultTokenDeadAt = nil
+	session.VaultTokenLeaseEnd = nil
+	return nil
+}
+
+func (m *MemoryStorage) SetUserSessionVaultLeaseEnd(ctx context.Context, id, vaultToken string, end time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	session, exists := m.userSessions[id]
+	if !exists {
+		return ErrSessionNotFound
+	}
+	if session.VaultToken == vaultToken {
+		session.VaultTokenLeaseEnd = &end
+	}
 	return nil
 }
 
