@@ -786,6 +786,9 @@ function KeyCard({ keyData, hasLocalShare, onDelete, onRecover, onMigrate, onMak
           <code style={{ fontSize: '12px', wordBreak: 'break-all', color: 'var(--signer-primary)' }}>
             {bunkerUrl}
           </code>
+          <p style={{ fontSize: '12px', margin: '8px 0 0' }}>
+            This link works once, for 10 minutes. Paste it into your app now; if it has expired, make a new one.
+          </p>
         </div>
       )}
     </div>

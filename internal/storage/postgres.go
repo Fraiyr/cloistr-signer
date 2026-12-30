@@ -2000,9 +2000,14 @@ func (ps *PostgresStorage) ValidateBunkerSecret(ctx context.Context, keyPubkey, 
 
 	// Mark as used
 	now := time.Now()
-	_, err = ps.db.ExecContext(ctx, `UPDATE signer_bunker_secrets SET used_at = $1 WHERE id = $2`, now, bs.ID)
+	// Only the first connect wins: the row is claimed only while unused, so two
+	// presenting the same secret at once cannot both get the grant.
+	res, err := ps.db.ExecContext(ctx, `UPDATE signer_bunker_secrets SET used_at = $1 WHERE id = $2 AND used_at IS NULL`, now, bs.ID)
 	if err != nil {
 		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return nil, ErrBunkerSecretInvalid
 	}
 
 	bs.UsedAt = &now
@@ -2012,6 +2017,17 @@ func (ps *PostgresStorage) ValidateBunkerSecret(ctx context.Context, keyPubkey, 
 func (ps *PostgresStorage) DeleteBunkerSecret(ctx context.Context, id string) error {
 	_, err := ps.db.ExecContext(ctx, `DELETE FROM signer_bunker_secrets WHERE id = $1`, id)
 	return err
+}
+
+func (ps *PostgresStorage) CapUnusedBunkerSecrets(ctx context.Context, maxAge time.Duration) (int64, error) {
+	res, err := ps.db.ExecContext(ctx, `
+		UPDATE signer_bunker_secrets
+		SET expires_at = created_at + make_interval(secs => $1)
+		WHERE used_at IS NULL AND expires_at > created_at + make_interval(secs => $1)`, maxAge.Seconds())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (ps *PostgresStorage) CleanExpiredBunkerSecrets(ctx context.Context) error {

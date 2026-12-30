@@ -3039,9 +3039,12 @@ func (ss *SQLiteStorage) ValidateBunkerSecret(ctx context.Context, keyPubkey, se
 
 	// Mark as used
 	now := time.Now()
-	_, err = ss.db.ExecContext(ctx, `UPDATE signer_bunker_secrets SET used_at = ? WHERE id = ?`, formatTime(now), bs.ID)
+	res, err := ss.db.ExecContext(ctx, `UPDATE signer_bunker_secrets SET used_at = ? WHERE id = ? AND used_at IS NULL`, formatTime(now), bs.ID)
 	if err != nil {
 		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return nil, ErrBunkerSecretInvalid
 	}
 	bs.UsedAt = &now
 
@@ -3051,6 +3054,38 @@ func (ss *SQLiteStorage) ValidateBunkerSecret(ctx context.Context, keyPubkey, se
 func (ss *SQLiteStorage) DeleteBunkerSecret(ctx context.Context, id string) error {
 	_, err := ss.db.ExecContext(ctx, `DELETE FROM signer_bunker_secrets WHERE id = ?`, id)
 	return err
+}
+
+func (ss *SQLiteStorage) CapUnusedBunkerSecrets(ctx context.Context, maxAge time.Duration) (int64, error) {
+	rows, err := ss.db.QueryContext(ctx, `SELECT id, created_at, expires_at FROM signer_bunker_secrets WHERE used_at IS NULL`)
+	if err != nil {
+		return 0, err
+	}
+	type cap struct {
+		id    string
+		limit time.Time
+	}
+	var caps []cap
+	for rows.Next() {
+		var id string
+		var created, expires sql.NullString
+		if err := rows.Scan(&id, &created, &expires); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if limit := parseTime(created.String).Add(maxAge); parseTime(expires.String).After(limit) {
+			caps = append(caps, cap{id, limit})
+		}
+	}
+	rows.Close()
+	var n int64
+	for _, c := range caps {
+		if _, err := ss.db.ExecContext(ctx, `UPDATE signer_bunker_secrets SET expires_at = ? WHERE id = ?`, formatTime(c.limit), c.id); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
 }
 
 func (ss *SQLiteStorage) CleanExpiredBunkerSecrets(ctx context.Context) error {

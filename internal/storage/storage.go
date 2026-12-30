@@ -692,6 +692,9 @@ type Storage interface {
 	ValidateBunkerSecret(ctx context.Context, keyPubkey, secret string) (*BunkerSecret, error)
 	DeleteBunkerSecret(ctx context.Context, id string) error
 	CleanExpiredBunkerSecrets(ctx context.Context) error
+	// CapUnusedBunkerSecrets shortens every unused secret to at most maxAge
+	// from its creation, and reports how many it shortened.
+	CapUnusedBunkerSecrets(ctx context.Context, maxAge time.Duration) (int64, error)
 
 	// Settings management (for signer identity, etc.)
 	GetSetting(ctx context.Context, key string) (string, error)
@@ -2028,6 +2031,19 @@ func (m *MemoryStorage) ValidateBunkerSecret(ctx context.Context, keyPubkey, sec
 	bs.UsedAt = &now
 
 	return bs, nil
+}
+
+func (m *MemoryStorage) CapUnusedBunkerSecrets(ctx context.Context, maxAge time.Duration) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var n int64
+	for _, bs := range m.bunkerSecrets {
+		if limit := bs.CreatedAt.Add(maxAge); bs.UsedAt == nil && bs.ExpiresAt.After(limit) {
+			bs.ExpiresAt = limit
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (m *MemoryStorage) DeleteBunkerSecret(ctx context.Context, id string) error {
