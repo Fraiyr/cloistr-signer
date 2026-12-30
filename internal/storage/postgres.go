@@ -341,6 +341,7 @@ func (ps *PostgresStorage) migrate() error {
 
 	CREATE INDEX IF NOT EXISTS idx_signer_web_sessions_user ON signer_web_sessions(user_id);
 	CREATE INDEX IF NOT EXISTS idx_signer_web_sessions_expires ON signer_web_sessions(expires_at);
+	CREATE INDEX IF NOT EXISTS idx_signer_web_sessions_user_expires ON signer_web_sessions(user_id, expires_at);
 
 	CREATE TABLE IF NOT EXISTS signer_bunker_secrets (
 		id TEXT PRIMARY KEY,
@@ -1913,6 +1914,40 @@ func (ps *PostgresStorage) ListUserSessions(ctx context.Context, userID string) 
 		sessions = append(sessions, session)
 	}
 	return sessions, rows.Err()
+}
+
+func (ps *PostgresStorage) GetLatestUserSessionWithVaultToken(ctx context.Context, userID string) (*UserSession, error) {
+	session := &UserSession{}
+	var tokenHash, vaultToken, userAgent, ipAddress sql.NullString
+	var lastActivity sql.NullTime
+	err := ps.db.QueryRowContext(ctx, `
+		SELECT id, user_id, token_hash, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at
+		FROM signer_web_sessions
+		WHERE user_id = $1 AND expires_at > NOW() AND vault_token IS NOT NULL AND vault_token != ''
+		ORDER BY created_at DESC LIMIT 1`, userID).
+		Scan(&session.ID, &session.UserID, &tokenHash, &vaultToken, &userAgent, &ipAddress, &session.RememberDevice, &lastActivity, &session.ExpiresAt, &session.CreatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if tokenHash.Valid {
+		session.Token = tokenHash.String
+	}
+	if vaultToken.Valid {
+		session.VaultToken = vaultToken.String
+	}
+	if userAgent.Valid {
+		session.UserAgent = userAgent.String
+	}
+	if ipAddress.Valid {
+		session.IPAddress = ipAddress.String
+	}
+	if lastActivity.Valid {
+		session.LastActivity = &lastActivity.Time
+	}
+	return session, nil
 }
 
 func (ps *PostgresStorage) UpdateUserSessionActivity(ctx context.Context, id string) error {

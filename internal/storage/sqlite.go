@@ -128,6 +128,7 @@ func (ss *SQLiteStorage) initSchema() error {
 
 	CREATE INDEX IF NOT EXISTS idx_signer_web_sessions_user ON signer_web_sessions(user_id);
 	CREATE INDEX IF NOT EXISTS idx_signer_web_sessions_expires ON signer_web_sessions(expires_at);
+	CREATE INDEX IF NOT EXISTS idx_signer_web_sessions_user_expires ON signer_web_sessions(user_id, expires_at);
 
 	-- Keys table
 	CREATE TABLE IF NOT EXISTS signer_keys (
@@ -1730,6 +1731,43 @@ func (ss *SQLiteStorage) ListUserSessions(ctx context.Context, userID string) ([
 		sessions = append(sessions, session)
 	}
 	return sessions, rows.Err()
+}
+
+func (ss *SQLiteStorage) GetLatestUserSessionWithVaultToken(ctx context.Context, userID string) (*UserSession, error) {
+	session := &UserSession{}
+	var vaultToken, lastActivity, expiresAt, createdAt sql.NullString
+	var rememberDevice int
+
+	err := ss.db.QueryRowContext(ctx, `
+		SELECT id, user_id, token, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at
+		FROM signer_web_sessions
+		WHERE user_id = ? AND expires_at > ? AND vault_token IS NOT NULL AND vault_token != ''
+		ORDER BY created_at DESC LIMIT 1`,
+		userID, formatTime(time.Now())).
+		Scan(&session.ID, &session.UserID, &session.Token, &vaultToken,
+			&session.UserAgent, &session.IPAddress, &rememberDevice, &lastActivity, &expiresAt, &createdAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if vaultToken.Valid {
+		session.VaultToken = vaultToken.String
+	}
+	session.RememberDevice = rememberDevice != 0
+	if lastActivity.Valid {
+		t := parseTime(lastActivity.String)
+		session.LastActivity = &t
+	}
+	if expiresAt.Valid {
+		session.ExpiresAt = parseTime(expiresAt.String)
+	}
+	if createdAt.Valid {
+		session.CreatedAt = parseTime(createdAt.String)
+	}
+	return session, nil
 }
 
 func (ss *SQLiteStorage) DeleteUserSession(ctx context.Context, id string) error {

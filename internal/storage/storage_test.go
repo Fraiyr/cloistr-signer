@@ -942,6 +942,57 @@ func TestMemoryStorage_DeleteUserSessions(t *testing.T) {
 	}
 }
 
+func TestMemoryStorage_GetLatestUserSessionWithVaultToken(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStorage()
+
+	now := time.Now()
+	mustCreate := func(sess *UserSession) {
+		t.Helper()
+		if err := s.CreateUserSession(ctx, sess); err != nil {
+			t.Fatalf("CreateUserSession(%s) error = %v", sess.ID, err)
+		}
+	}
+	mustCreate(&UserSession{ID: "expired", UserID: "user1", VaultToken: "stale-tok", ExpiresAt: now.Add(-time.Hour), CreatedAt: now.Add(-2 * time.Hour)})
+	mustCreate(&UserSession{ID: "no-token", UserID: "user1", VaultToken: "", ExpiresAt: now.Add(time.Hour), CreatedAt: now.Add(-time.Minute)})
+	mustCreate(&UserSession{ID: "older-token", UserID: "user1", VaultToken: "old-tok", ExpiresAt: now.Add(time.Hour), CreatedAt: now.Add(-30 * time.Minute)})
+	mustCreate(&UserSession{ID: "newest-token", UserID: "user1", VaultToken: "newest-tok", ExpiresAt: now.Add(time.Hour), CreatedAt: now})
+
+	got, err := s.GetLatestUserSessionWithVaultToken(ctx, "user1")
+	if err != nil {
+		t.Fatalf("GetLatestUserSessionWithVaultToken() error = %v", err)
+	}
+	if got == nil || got.VaultToken != "newest-tok" {
+		t.Errorf("GetLatestUserSessionWithVaultToken() = %+v, want VaultToken %q", got, "newest-tok")
+	}
+
+	got, err = s.GetLatestUserSessionWithVaultToken(ctx, "no-such-user")
+	if err != nil {
+		t.Fatalf("GetLatestUserSessionWithVaultToken() error = %v", err)
+	}
+	if got != nil {
+		t.Errorf("GetLatestUserSessionWithVaultToken() for unknown user = %+v, want nil", got)
+	}
+
+	// Only expired or tokenless sessions: still nil.
+	s2 := NewMemoryStorage()
+	mustCreate2 := func(sess *UserSession) {
+		t.Helper()
+		if err := s2.CreateUserSession(ctx, sess); err != nil {
+			t.Fatalf("CreateUserSession(%s) error = %v", sess.ID, err)
+		}
+	}
+	mustCreate2(&UserSession{ID: "expired-only", UserID: "user2", VaultToken: "tok", ExpiresAt: now.Add(-time.Hour), CreatedAt: now})
+	mustCreate2(&UserSession{ID: "tokenless-only", UserID: "user2", VaultToken: "", ExpiresAt: now.Add(time.Hour), CreatedAt: now})
+	got, err = s2.GetLatestUserSessionWithVaultToken(ctx, "user2")
+	if err != nil {
+		t.Fatalf("GetLatestUserSessionWithVaultToken() error = %v", err)
+	}
+	if got != nil {
+		t.Errorf("GetLatestUserSessionWithVaultToken() = %+v, want nil when all sessions are expired or tokenless", got)
+	}
+}
+
 // Bunker Secret Tests
 
 func TestMemoryStorage_BunkerSecretLifecycle(t *testing.T) {

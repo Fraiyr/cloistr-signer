@@ -403,6 +403,51 @@ func TestSQLiteStorage_SessionLifecycle(t *testing.T) {
 	}
 }
 
+func TestSQLiteStorage_GetLatestUserSessionWithVaultToken(t *testing.T) {
+	tmpFile := t.TempDir() + "/test.db"
+	s, err := NewSQLiteStorage(tmpFile)
+	if err != nil {
+		t.Fatalf("NewSQLiteStorage() error = %v", err)
+	}
+	defer s.Close()
+
+	ctx := context.Background()
+	mustCreateOwner(t, s, ctx, "user1")
+
+	now := time.Now()
+	mustCreate := func(sess *UserSession) {
+		t.Helper()
+		if err := s.CreateUserSession(ctx, sess); err != nil {
+			t.Fatalf("CreateUserSession(%s) error = %v", sess.ID, err)
+		}
+	}
+	mustCreate(&UserSession{ID: "expired", UserID: "user1", VaultToken: "stale-tok", ExpiresAt: now.Add(-time.Hour), CreatedAt: now.Add(-2 * time.Hour)})
+	mustCreate(&UserSession{ID: "no-token", UserID: "user1", VaultToken: "", ExpiresAt: now.Add(time.Hour), CreatedAt: now.Add(-time.Minute)})
+	mustCreate(&UserSession{ID: "older-token", UserID: "user1", VaultToken: "old-tok", ExpiresAt: now.Add(time.Hour), CreatedAt: now.Add(-30 * time.Minute)})
+	mustCreate(&UserSession{ID: "newest-token", UserID: "user1", VaultToken: "newest-tok", ExpiresAt: now.Add(time.Hour), CreatedAt: now})
+
+	got, err := s.GetLatestUserSessionWithVaultToken(ctx, "user1")
+	if err != nil {
+		t.Fatalf("GetLatestUserSessionWithVaultToken() error = %v", err)
+	}
+	if got == nil || got.VaultToken != "newest-tok" {
+		t.Errorf("GetLatestUserSessionWithVaultToken() = %+v, want VaultToken %q", got, "newest-tok")
+	}
+
+	// Only expired or tokenless sessions for a different user: nil, no error.
+	mustCreateOwner(t, s, ctx, "user2")
+	mustCreate(&UserSession{ID: "expired-only", UserID: "user2", VaultToken: "tok", ExpiresAt: now.Add(-time.Hour), CreatedAt: now})
+	mustCreate(&UserSession{ID: "tokenless-only", UserID: "user2", VaultToken: "", ExpiresAt: now.Add(time.Hour), CreatedAt: now})
+
+	got, err = s.GetLatestUserSessionWithVaultToken(ctx, "user2")
+	if err != nil {
+		t.Fatalf("GetLatestUserSessionWithVaultToken() error = %v", err)
+	}
+	if got != nil {
+		t.Errorf("GetLatestUserSessionWithVaultToken() = %+v, want nil when all sessions are expired or tokenless", got)
+	}
+}
+
 func TestSQLiteStorage_PendingRequestLifecycle(t *testing.T) {
 	tmpFile := t.TempDir() + "/test.db"
 	s, err := NewSQLiteStorage(tmpFile)

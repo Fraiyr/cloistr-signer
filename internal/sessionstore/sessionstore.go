@@ -191,6 +191,26 @@ func (s *Store) ListUserSessions(ctx context.Context, userID string) ([]*storage
 	return sessions, nil
 }
 
+// GetLatestUserSessionWithVaultToken returns the most recently created
+// unexpired session for userID that has a non-empty VaultToken, or nil if
+// none exists.
+func (s *Store) GetLatestUserSessionWithVaultToken(ctx context.Context, userID string) (*storage.UserSession, error) {
+	sessions, err := s.ListUserSessions(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	var latest *storage.UserSession
+	for _, sess := range sessions {
+		if sess.VaultToken == "" {
+			continue
+		}
+		if latest == nil || sess.CreatedAt.After(latest.CreatedAt) {
+			latest = sess
+		}
+	}
+	return latest, nil
+}
+
 // mutate reads a session, applies fn, and writes it back preserving the TTL.
 func (s *Store) mutate(ctx context.Context, id string, fn func(*storage.UserSession)) error {
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
