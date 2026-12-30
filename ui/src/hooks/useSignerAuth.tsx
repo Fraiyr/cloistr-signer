@@ -132,6 +132,19 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
     setUser(newUser);
     apiClient.setToken(newToken);
     setLoginModalOpen(false);
+    // The header's account menu needs the identity pubkey. A sign-in answer
+    // that lacks it (older signer, or a sign-in method that does not send it)
+    // is completed from users/me, which always reports it.
+    if (!newUser.pubkey) {
+      void apiClient
+        .getMe()
+        .then((me) => {
+          if (!me.pubkey) return;
+          setUser((cur) => (cur && cur.id === me.id ? { ...cur, pubkey: me.pubkey } : cur));
+          localStorage.setItem(STORAGE_KEYS.USER, JSON.stringify({ ...newUser, pubkey: me.pubkey }));
+        })
+        .catch(() => {});
+    }
   }, []);
 
   const clearAuthState = useCallback(() => {

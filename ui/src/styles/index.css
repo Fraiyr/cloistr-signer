@@ -108,12 +108,10 @@ a:hover {
 
 .app-subheader {
   display: flex;
-  /* Horizontal scroll on mobile rather than wrap — prevents the nav strip from
-     eating 2+ lines of vertical space on 390px viewports. */
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  /* Hide scrollbar visually on webkit but keep it functional */
-  scrollbar-width: none;
+  /* Wrap rather than scroll: a sideways-scrolling strip with a hidden
+     scrollbar left FROST, Settings and Users off-screen at 390 px with no
+     sign that they exist. */
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-xs);
   padding: 0 var(--space-sm);
@@ -122,10 +120,6 @@ a:hover {
   position: sticky;
   top: var(--header-height);
   z-index: 100;
-}
-
-.app-subheader::-webkit-scrollbar {
-  display: none;
 }
 
 .app-subheader-link {
@@ -140,7 +134,6 @@ a:hover {
   border-bottom: 2px solid transparent;
   transition: color 0.15s, border-color 0.15s;
   white-space: nowrap;
-  /* No flex-shrink so links don't compress — they scroll instead */
   flex-shrink: 0;
 }
 
