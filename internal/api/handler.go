@@ -3901,8 +3901,15 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 						atomic.AddInt32(&expired, 1)
 						slog.Warn("user vault token has expired and cannot be renewed; user must log in again to restore signing",
 							"user_id", user.ID, "session_id", sess.ID)
-						if markErr := h.storage.MarkUserSessionVaultDead(ctx, sess.ID); markErr != nil {
-							slog.Warn("failed to mark session's vault token dead", "user_id", user.ID, "session_id", sess.ID, "error", markErr)
+						// Every session holding this token, or a restore would pick
+						// the next one and try the same dead token.
+						for _, other := range sessions {
+							if other.VaultToken != sess.VaultToken {
+								continue
+							}
+							if markErr := h.storage.MarkUserSessionVaultDead(ctx, other.ID, other.VaultToken); markErr != nil {
+								slog.Warn("failed to mark session's vault token dead", "user_id", user.ID, "session_id", other.ID, "error", markErr)
+							}
 						}
 					} else {
 						atomic.AddInt32(&failed, 1)
@@ -3934,6 +3941,17 @@ func (h *Handler) vaultRefreshConcurrency() int {
 		return 8
 	}
 	return h.config.VaultRefreshConcurrency
+}
+
+// RestoreKeysOnStartup runs both startup restores, Vault sessions and "stay
+// signed in" seals, and then lets the signer report ready (Signer.IsReady).
+func (h *Handler) RestoreKeysOnStartup(ctx context.Context) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); h.RestoreVaultKeysOnStartup(ctx) }()
+	go func() { defer wg.Done(); h.reconcileSeals(ctx) }()
+	wg.Wait()
+	h.signer.MarkStartupLoadDone()
 }
 
 // RestoreVaultKeysOnStartup walks every user, picks their most recent active

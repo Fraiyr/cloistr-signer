@@ -436,7 +436,12 @@ func (c *KeyRelayClient) GetConnectedRelays() []string {
 // SubscribeWithAuth authenticates as this key and subscribes to the given filters.
 // This is required for HAVEN-enabled relays where inbox events can only be read
 // by the authenticated owner of that inbox.
-func (c *KeyRelayClient) SubscribeWithAuth(ctx context.Context, filters nostr.Filters, handler func(*nostr.Event, string)) {
+//
+// The returned channel closes once the key is being listened for: every relay
+// connected right now has confirmed the subscription (EOSE) or failed, and at
+// least one confirmed. If all of them failed, the first reconnect that is
+// confirmed closes it.
+func (c *KeyRelayClient) SubscribeWithAuth(ctx context.Context, filters nostr.Filters, handler func(*nostr.Event, string)) <-chan struct{} {
 	c.mu.RLock()
 	relaysCopy := make(map[string]*nostr.Relay)
 	for url, relay := range c.relays {
@@ -444,17 +449,55 @@ func (c *KeyRelayClient) SubscribeWithAuth(ctx context.Context, filters nostr.Fi
 	}
 	c.mu.RUnlock()
 
+	tr := &subTracker{waiting: len(relaysCopy), done: make(chan struct{})}
 	for url, relay := range relaysCopy {
-		go c.subscribeToRelayWithAuth(ctx, url, relay, filters, handler)
+		go func() {
+			var once sync.Once
+			settle := func(confirmed bool) { once.Do(func() { tr.settle(confirmed, true) }) }
+			defer settle(false)
+			c.subscribeToRelayWithAuth(ctx, url, relay, filters, handler, func() { settle(true) })
+		}()
 	}
 
 	// Start reconnection loop
-	go c.subscribeReconnectLoop(ctx, filters, handler)
+	go c.subscribeReconnectLoop(ctx, filters, handler, func() { tr.settle(true, false) })
+	return tr.done
 }
+
+// subTracker decides when a key counts as subscribed, see SubscribeWithAuth.
+type subTracker struct {
+	mu        sync.Mutex
+	waiting   int // initial relays neither confirmed nor failed yet
+	confirmed bool
+	closed    bool
+	done      chan struct{}
+}
+
+func (t *subTracker) settle(confirmed, initial bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if initial {
+		t.waiting--
+	}
+	t.confirmed = t.confirmed || confirmed
+	if t.confirmed && t.waiting <= 0 && !t.closed {
+		t.closed = true
+		close(t.done)
+	}
+}
+
+// storedRequestMaxAge is how old a request may be when a relay replays it from
+// storage. Some relays keep ephemeral events for minutes, so a starting replica
+// is handed requests from before it listened: a recent one is still worth
+// answering, an older one was given up on by its client. It must not exceed the
+// request-claim TTL (60s), which is what stops a second answer to a request
+// another replica already handled. Live requests are not age-checked: a client
+// clock may run slow.
+const storedRequestMaxAge = 60 * time.Second
 
 // subscribeToRelayWithAuth subscribes to a relay, authenticating if required.
 // NIP-42 flow: subscribe first, if rejected with restricted/auth, authenticate and retry.
-func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url string, relay *nostr.Relay, filters nostr.Filters, handler func(*nostr.Event, string)) {
+func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url string, relay *nostr.Relay, filters nostr.Filters, handler func(*nostr.Event, string), onConfirmed func()) {
 	// First attempt without auth
 	sub, err := relay.Subscribe(ctx, filters)
 	if err != nil {
@@ -474,10 +517,14 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 	slog.Info("subscribed", "pubkey", shorten.ID(c.pubkey), "url", url, "filters", filters)
 
 	// Monitor for immediate CLOSED (auth rejection) vs normal event flow
+	stored := true // until EOSE, events come from the relay's storage
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-sub.EndOfStoredEvents:
+			stored = false
+			onConfirmed()
 		case reason, ok := <-sub.ClosedReason:
 			if !ok {
 				// Channel closed without reason
@@ -503,6 +550,7 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 					return
 				}
 				slog.Info("subscribed after auth", "pubkey", shorten.ID(c.pubkey), "url", url)
+				stored = true
 				// Continue the loop with new subscription
 				continue
 			}
@@ -520,6 +568,10 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 				delete(c.relays, url)
 				c.mu.Unlock()
 				return
+			}
+			if stored && time.Since(ev.CreatedAt.Time()) > storedRequestMaxAge {
+				slog.Info("stale stored event skipped", "event_id", ev.ID, "created", ev.CreatedAt.Time().Format(time.RFC3339), "url", url)
+				continue
 			}
 			safe.Do("handling a relay event", func() { handler(ev, url) })
 		}
@@ -543,7 +595,7 @@ func (c *KeyRelayClient) authAndRetrySubscribe(ctx context.Context, url string, 
 }
 
 // subscribeReconnectLoop periodically reconnects dropped relays and re-subscribes
-func (c *KeyRelayClient) subscribeReconnectLoop(ctx context.Context, filters nostr.Filters, handler func(*nostr.Event, string)) {
+func (c *KeyRelayClient) subscribeReconnectLoop(ctx context.Context, filters nostr.Filters, handler func(*nostr.Event, string), onConfirmed func()) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
@@ -552,13 +604,13 @@ func (c *KeyRelayClient) subscribeReconnectLoop(ctx context.Context, filters nos
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			c.reconnectAndSubscribe(ctx, filters, handler)
+			c.reconnectAndSubscribe(ctx, filters, handler, onConfirmed)
 		}
 	}
 }
 
 // reconnectAndSubscribe reconnects to any disconnected relays and re-subscribes
-func (c *KeyRelayClient) reconnectAndSubscribe(ctx context.Context, filters nostr.Filters, handler func(*nostr.Event, string)) {
+func (c *KeyRelayClient) reconnectAndSubscribe(ctx context.Context, filters nostr.Filters, handler func(*nostr.Event, string), onConfirmed func()) {
 	c.mu.Lock()
 	// Find relays that need reconnection
 	connectedURLs := make(map[string]bool)
@@ -586,6 +638,6 @@ func (c *KeyRelayClient) reconnectAndSubscribe(ctx context.Context, filters nost
 		slog.Info("reconnected relay", "pubkey", shorten.ID(c.pubkey), "url", url)
 
 		// Authenticate and subscribe in goroutine
-		go c.subscribeToRelayWithAuth(ctx, url, relay, filters, handler)
+		go c.subscribeToRelayWithAuth(ctx, url, relay, filters, handler, onConfirmed)
 	}
 }

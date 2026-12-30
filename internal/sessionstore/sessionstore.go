@@ -286,16 +286,17 @@ func (s *Store) UpdateUserSessionActivity(ctx context.Context, id string) error 
 func (s *Store) UpdateUserSessionVaultToken(ctx context.Context, id, vaultToken string) error {
 	return s.mutate(ctx, id, func(sess *storage.UserSession) {
 		sess.VaultToken = vaultToken
+		sess.VaultTokenDeadAt = nil
 	})
 }
 
-// MarkUserSessionVaultDead records that this session's Vault token cannot be
-// renewed, so later refresh passes skip it. The session itself is left to
-// expire by its existing TTL; see CleanExpiredUserSessions below.
-func (s *Store) MarkUserSessionVaultDead(ctx context.Context, id string) error {
+// MarkUserSessionVaultDead: see storage.Storage. The session keeps its TTL.
+func (s *Store) MarkUserSessionVaultDead(ctx context.Context, id, vaultToken string) error {
 	return s.mutate(ctx, id, func(sess *storage.UserSession) {
-		now := time.Now()
-		sess.VaultTokenDeadAt = &now
+		if sess.VaultToken == vaultToken {
+			now := time.Now()
+			sess.VaultTokenDeadAt = &now
+		}
 	})
 }
 
@@ -334,11 +335,8 @@ func (s *Store) DeleteUserSessions(ctx context.Context, userID string) error {
 	return err
 }
 
-// CleanExpiredUserSessions is a no-op: Dragonfly expires session keys via TTL,
-// including ones MarkUserSessionVaultDead marked -- there is no separate grace
-// window here as there is for the SQL backends, since the key's own TTL
-// already bounds how long a vault-dead session can live. Stale entries left in
-// a user index set are pruned lazily by ListUserSessions.
+// CleanExpiredUserSessions is a no-op: Dragonfly expires session keys via TTL.
+// Stale entries left in a user index set are pruned lazily by ListUserSessions.
 func (s *Store) CleanExpiredUserSessions(ctx context.Context) error {
 	return nil
 }

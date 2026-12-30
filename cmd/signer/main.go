@@ -361,20 +361,21 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Restore Vault-encrypted keys for users with active sessions. Without
-	// this, a pod restart wipes the in-memory key map and signing silently
-	// breaks for every user until they each log out and back in.
-	go apiHandler.RestoreVaultKeysOnStartup(context.Background())
-
 	// Keep each live session's per-user Vault token alive. A session outlives
 	// the token it was issued by roughly ten to one, and the token cannot be
 	// re-minted without the user's password, so without renewal every session
 	// eventually loses Vault access while still looking signed in.
 	go apiHandler.StartUserTokenRenewal(ctx)
 
-	// "Stay signed in": restore sealed keys now and on every replica pass, so a
-	// deploy doesn't lock out users who chose to stay signed in.
 	configureStaySignedIn(apiHandler, cfg, vaultClient)
+
+	// Restore the keys of users with active sessions and of those who chose to
+	// stay signed in. Without this, a pod restart wipes the in-memory key map and
+	// signing silently breaks for every user until they each log out and back in.
+	// The pod reports ready only once this is done and the keys are subscribed.
+	go apiHandler.RestoreKeysOnStartup(context.Background())
+
+	// Then restore sealed keys on every replica pass.
 	go apiHandler.RunStaySignedIn(ctx)
 
 	// Initialize admin handler for DM-based management

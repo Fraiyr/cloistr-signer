@@ -309,10 +309,6 @@ type Service struct {
 }
 
 // UserSession represents an authenticated user session (JWT-based)
-// vaultDeadSessionGrace is how long a session marked VaultTokenDeadAt is kept
-// around (for diagnostics) before CleanExpiredUserSessions removes it.
-const vaultDeadSessionGrace = 24 * time.Hour
-
 type UserSession struct {
 	ID         string `json:"id"`
 	UserID     string `json:"user_id"`
@@ -665,11 +661,12 @@ type Storage interface {
 	// response is issued before Vault userpass finishes, so the session starts
 	// with an empty VaultToken and this method fills it in when Vault answers.
 	UpdateUserSessionVaultToken(ctx context.Context, id, vaultToken string) error
-	// MarkUserSessionVaultDead records that this session's Vault token failed
-	// to renew as unrenewable (Vault 403), so later refresh passes skip it
-	// instead of calling Vault again. CleanExpiredUserSessions later removes
-	// sessions marked dead long enough ago.
-	MarkUserSessionVaultDead(ctx context.Context, id string) error
+	// MarkUserSessionVaultDead records that vaultToken, held by this session,
+	// can no longer be renewed (Vault 403), so later passes skip it. It does
+	// nothing if the session holds another token by now. A new token
+	// (UpdateUserSessionVaultToken) clears the mark. The session itself lives on:
+	// it may still sign through a "stay signed in" seal.
+	MarkUserSessionVaultDead(ctx context.Context, id, vaultToken string) error
 	DeleteUserSession(ctx context.Context, id string) error
 	DeleteUserSessions(ctx context.Context, userID string) error
 	CleanExpiredUserSessions(ctx context.Context) error
@@ -1983,10 +1980,11 @@ func (m *MemoryStorage) UpdateUserSessionVaultToken(ctx context.Context, id, vau
 	}
 
 	session.VaultToken = vaultToken
+	session.VaultTokenDeadAt = nil
 	return nil
 }
 
-func (m *MemoryStorage) MarkUserSessionVaultDead(ctx context.Context, id string) error {
+func (m *MemoryStorage) MarkUserSessionVaultDead(ctx context.Context, id, vaultToken string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -1995,8 +1993,10 @@ func (m *MemoryStorage) MarkUserSessionVaultDead(ctx context.Context, id string)
 		return ErrSessionNotFound
 	}
 
-	now := time.Now()
-	session.VaultTokenDeadAt = &now
+	if session.VaultToken == vaultToken {
+		now := time.Now()
+		session.VaultTokenDeadAt = &now
+	}
 	return nil
 }
 
@@ -2035,8 +2035,7 @@ func (m *MemoryStorage) CleanExpiredUserSessions(ctx context.Context) error {
 
 	now := time.Now()
 	for id, session := range m.userSessions {
-		deadLongEnough := session.VaultTokenDeadAt != nil && now.Sub(*session.VaultTokenDeadAt) > vaultDeadSessionGrace
-		if now.After(session.ExpiresAt) || deadLongEnough {
+		if now.After(session.ExpiresAt) {
 			delete(m.userSessions, id)
 			if userSessions, exists := m.userSessionsByUser[session.UserID]; exists {
 				delete(userSessions, id)

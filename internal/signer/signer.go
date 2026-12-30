@@ -113,16 +113,13 @@ type Signer struct {
 	subCancels             map[string]context.CancelFunc // Per-key subscription cancel functions (pubkey -> cancel)
 	subLock                sync.Mutex                    // Protects subscription refresh
 
-	// Readiness: see IsReady. startupLoadDone flips once Start's synchronous
-	// key-load pass (and the refreshSubscription call that follows it) has
-	// run. expectedSubs/openedSubs track, per pubkey, which keys a
-	// subscription was started for and which of those actually reached the
-	// point of subscribing (see refreshSubscription).
-	startupLoadDone       atomic.Bool
-	startedAt             time.Time
-	expectedSubs          sync.Map // pubkey -> struct{}
-	openedSubs            sync.Map // pubkey -> struct{}
-	readyDeadlineWarnOnce sync.Once
+	// Readiness, see IsReady. pendingSubs holds the keys whose subscription was
+	// started but that no relay has confirmed yet.
+	startedAt       time.Time
+	startupLoadDone atomic.Bool
+	ready           atomic.Bool // latched: once ready, later sign-ins never undo it
+	pendingSubsMu   sync.Mutex
+	pendingSubs     map[string]struct{}
 }
 
 // frostEncryptorAdapter wraps crypto.Encryptor to implement frost.Encryptor
@@ -302,8 +299,6 @@ func (s *Signer) Start(ctx context.Context) error {
 	// Start subscription with #p filter for our keys
 	s.refreshSubscription()
 
-	s.startupLoadDone.Store(true)
-
 	return nil
 }
 
@@ -366,6 +361,7 @@ func (s *Signer) refreshSubscription() {
 			slog.Info("canceling subscription for removed key", "pubkey", shorten.ID(pubkey))
 			cancel()
 			delete(s.subCancels, pubkey)
+			s.subscriptionSettled(pubkey)
 		}
 	}
 
@@ -383,7 +379,7 @@ func (s *Signer) refreshSubscription() {
 		// Create per-key subscription context
 		subCtx, cancel := context.WithCancel(s.ctx)
 		s.subCancels[pubkey] = cancel
-		s.expectedSubs.Store(pubkey, struct{}{})
+		s.subscriptionPending(pubkey)
 
 		// Get or create per-key relay client. Its connections open in the
 		// background, paced to stay under the relays' per-IP connection
@@ -392,14 +388,12 @@ func (s *Signer) refreshSubscription() {
 		relays := keyRelaysCopy[pubkey]
 		keyClient := s.keyRelayManager.GetClient(s.ctx, pubkey, privateKey, relays)
 
-		// Create filter for just this key's pubkey. Since widens the window
-		// to catch a request published just before this subscription opened
-		// (e.g. right after a deploy or a key being added).
-		since := nostr.Timestamp(time.Now().Add(-s.subscribeLookback()).Unix())
+		// Create filter for just this key's pubkey. No Since: it would also drop
+		// live requests from a client whose clock runs slow. Requests a relay
+		// replays from storage are age-checked in the relay client instead.
 		filters := nostr.Filters{{
 			Kinds: []int{KindNIP46Request},
 			Tags:  nostr.TagMap{"p": []string{pubkey}},
-			Since: &since,
 		}}
 
 		// Subscribe with authentication (required for HAVEN inbox access)
@@ -409,8 +403,12 @@ func (s *Signer) refreshSubscription() {
 				return
 			}
 			slog.Info("starting per-key authenticated subscription", "pubkey", shorten.ID(pubkey), "relays", len(keyClient.GetConnectedRelays()))
-			keyClient.SubscribeWithAuth(subCtx, filters, s.handleEventWithRelay)
-			s.openedSubs.Store(pubkey, struct{}{})
+			subscribed := keyClient.SubscribeWithAuth(subCtx, filters, s.handleEventWithRelay)
+			select {
+			case <-subscribed:
+				s.subscriptionSettled(pubkey)
+			case <-subCtx.Done():
+			}
 		}(pubkey)
 	}
 
@@ -428,20 +426,15 @@ func (s *Signer) refreshSubscription() {
 		// Create subscription context
 		subCtx, cancel := context.WithCancel(s.ctx)
 		s.subCancels[pubkey] = cancel
-		s.expectedSubs.Store(pubkey, struct{}{})
 
-		since := nostr.Timestamp(time.Now().Add(-s.subscribeLookback()).Unix())
 		filters := nostr.Filters{{
 			Kinds: []int{KindNIP46Request},
 			Tags:  nostr.TagMap{"p": []string{pubkey}},
-			Since: &since,
 		}}
 
 		slog.Info("starting FROST key subscription (unauthenticated)", "pubkey", shorten.ID(pubkey))
 
-		// FROST keys use main relay client (may not work on HAVEN relays without auth).
-		// No readiness wait is needed here, so the subscription is "opened" immediately.
-		s.openedSubs.Store(pubkey, struct{}{})
+		// FROST keys use main relay client (may not work on HAVEN relays without auth)
 		go s.relayClient.SubscribeWithRelayInfoReconnect(subCtx, filters, s.handleEventWithRelay)
 	}
 
@@ -653,16 +646,6 @@ func (s *Signer) UnregisterFrostKey(pubkey string) {
 	s.refreshSubscription()
 }
 
-// subscribeLookback is how far back a new subscription's filter (and the
-// staleness check in handleEventWithRelay) reaches, in case of a zero/unset
-// config (e.g. a test building a Signer directly).
-func (s *Signer) subscribeLookback() time.Duration {
-	if s.config == nil || s.config.SubscribeLookbackSeconds <= 0 {
-		return 120 * time.Second
-	}
-	return time.Duration(s.config.SubscribeLookbackSeconds) * time.Second
-}
-
 // nip40Expired reports whether tags carry a NIP-40 "expiration" tag naming a
 // unix timestamp in the past.
 func nip40Expired(tags nostr.Tags) (bool, string) {
@@ -706,16 +689,9 @@ func (s *Signer) handleEventWithRelay(event *nostr.Event, sourceRelay string) {
 		return
 	}
 
-	// A request older than our lookback window, or one carrying a NIP-40
-	// expiration already in the past, is never answered: the client has
-	// long since stopped waiting. Checked before claim/dedup so a stale
-	// redelivery costs nothing on any replica.
-	if cutoff := time.Now().Add(-s.subscribeLookback()); event.CreatedAt < nostr.Timestamp(cutoff.Unix()) {
-		slog.Info("stale NIP-46 request skipped", "event_id", event.ID, "created", time.Unix(int64(event.CreatedAt), 0).Format(time.RFC3339), "relay", sourceRelay)
-		return
-	}
+	// A request past its own NIP-40 expiration is never answered.
 	if expired, exp := nip40Expired(event.Tags); expired {
-		slog.Info("stale NIP-46 request skipped", "event_id", event.ID, "expiration", exp, "relay", sourceRelay)
+		slog.Info("expired NIP-46 request skipped", "event_id", event.ID, "expiration", exp, "relay", sourceRelay)
 		return
 	}
 
@@ -2523,40 +2499,67 @@ func (s *Signer) SendNostrConnectResponse(ctx context.Context, signerPubkey, cli
 	)
 }
 
-// GetStatus returns the current signer status
-// IsReady reports whether the startup key-load pass has finished and every
-// key that pass expected a subscription for has actually reached the point
-// of subscribing. Once config.ReadyDeadlineSeconds (default 90) has elapsed
-// since Start, it reports ready regardless, logging exactly one WARN (across
-// this Signer's lifetime) naming how many keys never subscribed.
-func (s *Signer) IsReady() bool {
-	if !s.startupLoadDone.Load() {
-		return false
-	}
+const defaultReadyDeadline = 180 * time.Second
 
-	expected := 0
-	s.expectedSubs.Range(func(_, _ any) bool { expected++; return true })
-	opened := 0
-	s.openedSubs.Range(func(_, _ any) bool { opened++; return true })
-	if opened >= expected {
+// MarkStartupLoadDone says every key restore of this start has finished. Start
+// cannot say so itself: user-held keys are restored afterwards, by the API
+// handler (RestoreKeysOnStartup).
+func (s *Signer) MarkStartupLoadDone() { s.startupLoadDone.Store(true) }
+
+func (s *Signer) subscriptionPending(pubkey string) {
+	s.pendingSubsMu.Lock()
+	defer s.pendingSubsMu.Unlock()
+	if s.pendingSubs == nil {
+		s.pendingSubs = make(map[string]struct{})
+	}
+	s.pendingSubs[pubkey] = struct{}{}
+}
+
+func (s *Signer) subscriptionSettled(pubkey string) {
+	s.pendingSubsMu.Lock()
+	defer s.pendingSubsMu.Unlock()
+	delete(s.pendingSubs, pubkey)
+}
+
+// IsReady reports whether this replica can take over signing: the startup key
+// restores are done and a relay has confirmed every restored key's
+// subscription. During a rolling update the old replica keeps running until
+// this is true, so a premature yes leaves nobody listening.
+//
+// ReadyDeadlineSeconds after Start it says yes regardless, with one WARN, so a
+// single broken key or relay cannot keep a replica out forever. Once ready it
+// stays ready: a later sign-in opening a subscription must not undo it.
+func (s *Signer) IsReady() bool {
+	if s.ready.Load() {
+		return true
+	}
+	loaded := s.startupLoadDone.Load()
+	s.pendingSubsMu.Lock()
+	pending := len(s.pendingSubs)
+	s.pendingSubsMu.Unlock()
+
+	if loaded && pending == 0 {
+		if s.ready.CompareAndSwap(false, true) {
+			slog.Info("signer ready: keys restored and subscribed", "seconds", int(time.Since(s.startedAt).Seconds()))
+		}
 		return true
 	}
 
-	deadline := 90 * time.Second
+	deadline := defaultReadyDeadline
 	if s.config != nil && s.config.ReadyDeadlineSeconds > 0 {
 		deadline = time.Duration(s.config.ReadyDeadlineSeconds) * time.Second
 	}
-	if time.Since(s.startedAt) < deadline {
+	if s.startedAt.IsZero() || time.Since(s.startedAt) < deadline {
 		return false
 	}
-
-	s.readyDeadlineWarnOnce.Do(func() {
-		slog.Warn("readiness deadline reached with keys still not subscribed",
-			"not_subscribed", expected-opened, "expected", expected, "opened", opened)
-	})
+	if s.ready.CompareAndSwap(false, true) {
+		slog.Warn("readiness deadline reached; serving anyway",
+			"key_restore_done", loaded, "keys_not_subscribed", pending)
+	}
 	return true
 }
 
+// GetStatus returns the current signer status
 func (s *Signer) GetStatus() map[string]interface{} {
 	var connectedRelays []string
 	if s.relayClient != nil {

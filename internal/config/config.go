@@ -48,13 +48,9 @@ type Config struct {
 	// ShutdownDrainSeconds is how long the pod keeps serving after SIGTERM with
 	// readiness failing, so traffic moves off it before it closes (SHUTDOWN_DRAIN_SECONDS, default 10).
 	ShutdownDrainSeconds int `yaml:"shutdown_drain_seconds"`
-	// SubscribeLookbackSeconds widens each new subscription's filter with a
-	// Since of now minus this many seconds, so a request published just
-	// before the subscription opens is still answered (SIGNER_SUBSCRIBE_LOOKBACK_SECONDS, default 120).
-	SubscribeLookbackSeconds int `yaml:"-"`
 	// ReadyDeadlineSeconds bounds how long /health/ready reports not-ready
-	// while waiting for startup key load and per-key subscriptions to open
-	// (SIGNER_READY_DEADLINE_SECONDS, default 90).
+	// while startup key restores and per-key subscriptions are unfinished
+	// (SIGNER_READY_DEADLINE_SECONDS, default 180).
 	ReadyDeadlineSeconds int `yaml:"-"`
 	// VaultRefreshConcurrency bounds how many users' Vault token
 	// renew/restore work runs at once during startup and the hourly refresh
@@ -462,8 +458,7 @@ func Load() (*Config, error) {
 	cfg.CallerLog = os.Getenv("SIGNER_CALLER_LOG") == "true"
 	cfg.OpenFrostMigrateB = os.Getenv("SIGNER_OPEN_FROST_MIGRATE_B") == "true"
 	cfg.ShutdownDrainSeconds = getEnvInt("SHUTDOWN_DRAIN_SECONDS", 10)
-	cfg.SubscribeLookbackSeconds = getEnvInt("SIGNER_SUBSCRIBE_LOOKBACK_SECONDS", 120)
-	cfg.ReadyDeadlineSeconds = getEnvInt("SIGNER_READY_DEADLINE_SECONDS", 90)
+	cfg.ReadyDeadlineSeconds = getEnvInt("SIGNER_READY_DEADLINE_SECONDS", 180)
 	cfg.VaultRefreshConcurrency = getEnvInt("SIGNER_VAULT_REFRESH_CONCURRENCY", 8)
 	cfg.PodIP = os.Getenv("POD_IP")
 	if ttlStr := os.Getenv("REQUEST_CLAIM_TTL_SECONDS"); ttlStr != "" {

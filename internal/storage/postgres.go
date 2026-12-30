@@ -1975,7 +1975,7 @@ func (ps *PostgresStorage) UpdateUserSessionActivity(ctx context.Context, id str
 
 func (ps *PostgresStorage) UpdateUserSessionVaultToken(ctx context.Context, id, vaultToken string) error {
 	result, err := ps.db.ExecContext(ctx, `
-		UPDATE signer_web_sessions SET vault_token = $1 WHERE id = $2 AND expires_at > NOW()`, vaultToken, id)
+		UPDATE signer_web_sessions SET vault_token = $1, vault_token_dead_at = NULL WHERE id = $2 AND expires_at > NOW()`, vaultToken, id)
 	if err != nil {
 		return err
 	}
@@ -1989,20 +1989,10 @@ func (ps *PostgresStorage) UpdateUserSessionVaultToken(ctx context.Context, id, 
 	return nil
 }
 
-func (ps *PostgresStorage) MarkUserSessionVaultDead(ctx context.Context, id string) error {
-	result, err := ps.db.ExecContext(ctx, `
-		UPDATE signer_web_sessions SET vault_token_dead_at = NOW() WHERE id = $1`, id)
-	if err != nil {
-		return err
-	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if rows == 0 {
-		return ErrSessionNotFound
-	}
-	return nil
+func (ps *PostgresStorage) MarkUserSessionVaultDead(ctx context.Context, id, vaultToken string) error {
+	_, err := ps.db.ExecContext(ctx, `
+		UPDATE signer_web_sessions SET vault_token_dead_at = NOW() WHERE id = $1 AND vault_token = $2`, id, vaultToken)
+	return err
 }
 
 func (ps *PostgresStorage) DeleteUserSession(ctx context.Context, id string) error {
@@ -2016,9 +2006,7 @@ func (ps *PostgresStorage) DeleteUserSessions(ctx context.Context, userID string
 }
 
 func (ps *PostgresStorage) CleanExpiredUserSessions(ctx context.Context) error {
-	_, err := ps.db.ExecContext(ctx, `
-		DELETE FROM signer_web_sessions
-		WHERE expires_at < NOW() OR (vault_token_dead_at IS NOT NULL AND vault_token_dead_at < NOW() - INTERVAL '24 hours')`)
+	_, err := ps.db.ExecContext(ctx, `DELETE FROM signer_web_sessions WHERE expires_at < NOW()`)
 	return err
 }
 

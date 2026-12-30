@@ -175,35 +175,57 @@ func TestRefreshUserVaultTokens_BoundedConcurrency(t *testing.T) {
 	}
 }
 
-// CleanExpiredUserSessions removes a session whose VaultTokenDeadAt is old
-// enough, even though it isn't otherwise expired.
-func TestCleanExpiredUserSessions_SweepsDeadSessions(t *testing.T) {
-	store := storage.NewMemoryStorage()
-	ctx := t.Context()
-
-	longAgo := time.Now().Add(-48 * time.Hour)
-	recent := time.Now().Add(-time.Minute)
-
-	if err := store.CreateUser(ctx, &storage.User{ID: "u1", Username: "u1", Role: "user"}); err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	old := &storage.UserSession{ID: "sess-old-dead", UserID: "u1", ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now(), VaultTokenDeadAt: &longAgo}
-	fresh := &storage.UserSession{ID: "sess-fresh-dead", UserID: "u1", ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now(), VaultTokenDeadAt: &recent}
-	if err := store.CreateUserSession(ctx, old); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CreateUserSession(ctx, fresh); err != nil {
+// Two sessions can hold the same token: both are marked, so a restore does not
+// pick the second one and try the dead token again.
+func TestRefreshUserVaultTokens_MarksEverySessionWithTheToken(t *testing.T) {
+	srv := fakeVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte(`{"errors":["permission denied"]}`))
+	})
+	h, store := testHandler(t)
+	h.vaultClient = mustVaultClient(t, srv.URL)
+	createUserWithSession(t, store, "u", "tok", time.Now().Add(time.Hour), nil)
+	if err := store.CreateUserSession(t.Context(), &storage.UserSession{
+		ID: "second", UserID: "u", VaultToken: "tok", ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now(),
+	}); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := store.CleanExpiredUserSessions(ctx); err != nil {
-		t.Fatalf("CleanExpiredUserSessions: %v", err)
-	}
+	h.refreshUserVaultTokens(t.Context())
 
-	if _, err := store.GetUserSession(ctx, "sess-old-dead"); err != storage.ErrSessionNotFound {
-		t.Errorf("sess-old-dead: err = %v, want ErrSessionNotFound (should have been swept)", err)
+	for _, id := range []string{"u-sess", "second"} {
+		sess, err := store.GetUserSession(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sess.VaultTokenDeadAt == nil {
+			t.Errorf("session %s not marked", id)
+		}
 	}
-	if _, err := store.GetUserSession(ctx, "sess-fresh-dead"); err != nil {
-		t.Errorf("sess-fresh-dead: err = %v, want nil (grace period not yet elapsed)", err)
+}
+
+// The signer must not count as loaded while a restore is still running: that
+// is what left nobody listening during a rolling update.
+func TestRestoreKeysOnStartup_ReadyOnlyAfterRestore(t *testing.T) {
+	inVault, release := make(chan struct{}), make(chan struct{})
+	srv := fakeVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+		close(inVault)
+		<-release
+		w.Write([]byte(`{"auth":{"lease_duration":3600}}`))
+	})
+	h, store := testHandler(t)
+	h.vaultClient = mustVaultClient(t, srv.URL)
+	createUserWithSession(t, store, "u", "tok", time.Now().Add(time.Hour), nil)
+
+	done := make(chan struct{})
+	go func() { h.RestoreKeysOnStartup(t.Context()); close(done) }()
+	<-inVault
+	if h.signer.IsReady() {
+		t.Error("ready while the key restore is still running")
+	}
+	close(release)
+	<-done
+	if !h.signer.IsReady() {
+		t.Error("not ready after the restore finished")
 	}
 }

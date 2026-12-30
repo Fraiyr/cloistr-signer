@@ -3209,22 +3209,18 @@ func (ss *SQLiteStorage) UpdateUserSessionActivity(ctx context.Context, id strin
 
 func (ss *SQLiteStorage) UpdateUserSessionVaultToken(ctx context.Context, id, vaultToken string) error {
 	_, err := ss.db.ExecContext(ctx, `
-		UPDATE signer_web_sessions SET vault_token = ? WHERE id = ?`, nullStr(vaultToken), id)
+		UPDATE signer_web_sessions SET vault_token = ?, vault_token_dead_at = NULL WHERE id = ?`, nullStr(vaultToken), id)
 	return err
 }
 
-func (ss *SQLiteStorage) MarkUserSessionVaultDead(ctx context.Context, id string) error {
+func (ss *SQLiteStorage) MarkUserSessionVaultDead(ctx context.Context, id, vaultToken string) error {
 	_, err := ss.db.ExecContext(ctx, `
-		UPDATE signer_web_sessions SET vault_token_dead_at = ? WHERE id = ?`, formatTime(time.Now()), id)
+		UPDATE signer_web_sessions SET vault_token_dead_at = ? WHERE id = ? AND vault_token = ?`, formatTime(time.Now()), id, vaultToken)
 	return err
 }
 
 func (ss *SQLiteStorage) CleanExpiredUserSessions(ctx context.Context) error {
-	now := time.Now()
-	_, err := ss.db.ExecContext(ctx, `
-		DELETE FROM signer_web_sessions
-		WHERE expires_at < ? OR (vault_token_dead_at IS NOT NULL AND vault_token_dead_at < ?)`,
-		formatTime(now), formatTime(now.Add(-vaultDeadSessionGrace)))
+	_, err := ss.db.ExecContext(ctx, `DELETE FROM signer_web_sessions WHERE expires_at < ?`, formatTime(time.Now()))
 	return err
 }
 
