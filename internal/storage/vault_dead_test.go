@@ -6,6 +6,32 @@ import (
 	"time"
 )
 
+// The lease end follows the token the same way as the dead mark.
+func checkLeaseEnd(t *testing.T, s Storage) {
+	t.Helper()
+	ctx := t.Context()
+	end := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	step := func(token string, want bool) {
+		t.Helper()
+		if err := s.SetUserSessionVaultLeaseEnd(ctx, "s", token, end); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.ListUserSessions(ctx, "u")
+		if err != nil || len(got) != 1 {
+			t.Fatalf("list: %d sessions, %v", len(got), err)
+		}
+		if e := got[0].VaultTokenLeaseEnd; (e != nil) != want || (want && !e.Equal(end)) {
+			t.Errorf("token %q: lease end = %v, want set = %v", token, e, want)
+		}
+	}
+	step("another", false)
+	step("old", true)
+	if err := s.UpdateUserSessionVaultToken(ctx, "s", "old"); err != nil {
+		t.Fatal(err)
+	}
+	step("another", false)
+}
+
 // A dead mark belongs to one token: it is not set for a token the session no
 // longer holds, a new token clears it, and it never ends the session.
 func TestMarkUserSessionVaultDead(t *testing.T) {
@@ -42,6 +68,7 @@ func TestMarkUserSessionVaultDead(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			checkLeaseEnd(t, s)
 			mark("another")
 			check("another token failed", false)
 			mark("old")

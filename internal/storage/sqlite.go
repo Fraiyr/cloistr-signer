@@ -124,7 +124,8 @@ func (ss *SQLiteStorage) initSchema() error {
 		last_activity TEXT,
 		expires_at TEXT NOT NULL,
 		created_at TEXT NOT NULL DEFAULT (datetime('now')),
-		vault_token_dead_at TEXT
+		vault_token_dead_at TEXT,
+		vault_token_lease_end TEXT
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_signer_web_sessions_user ON signer_web_sessions(user_id);
@@ -1655,14 +1656,14 @@ func (ss *SQLiteStorage) CreateUserSession(ctx context.Context, session *UserSes
 
 func (ss *SQLiteStorage) GetUserSession(ctx context.Context, id string) (*UserSession, error) {
 	session := &UserSession{}
-	var vaultToken, lastActivity, expiresAt, createdAt, vaultDeadAt sql.NullString
+	var vaultToken, lastActivity, expiresAt, createdAt, vaultDeadAt, vaultLeaseEnd sql.NullString
 	var rememberDevice int
 
 	err := ss.db.QueryRowContext(ctx, `
-		SELECT id, user_id, token, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at, vault_token_dead_at
+		SELECT id, user_id, token, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at, vault_token_dead_at, vault_token_lease_end
 		FROM signer_web_sessions WHERE id = ?`, id).
 		Scan(&session.ID, &session.UserID, &session.Token, &vaultToken,
-			&session.UserAgent, &session.IPAddress, &rememberDevice, &lastActivity, &expiresAt, &createdAt, &vaultDeadAt)
+			&session.UserAgent, &session.IPAddress, &rememberDevice, &lastActivity, &expiresAt, &createdAt, &vaultDeadAt, &vaultLeaseEnd)
 	if err == sql.ErrNoRows {
 		return nil, ErrSessionNotFound
 	}
@@ -1684,6 +1685,10 @@ func (ss *SQLiteStorage) GetUserSession(ctx context.Context, id string) (*UserSe
 	if createdAt.Valid {
 		session.CreatedAt = parseTime(createdAt.String)
 	}
+	if vaultLeaseEnd.Valid {
+		t := parseTime(vaultLeaseEnd.String)
+		session.VaultTokenLeaseEnd = &t
+	}
 	if vaultDeadAt.Valid {
 		t := parseTime(vaultDeadAt.String)
 		session.VaultTokenDeadAt = &t
@@ -1699,7 +1704,7 @@ func (ss *SQLiteStorage) GetUserSession(ctx context.Context, id string) (*UserSe
 func (ss *SQLiteStorage) ListUserSessions(ctx context.Context, userID string) ([]*UserSession, error) {
 	now := time.Now()
 	rows, err := ss.db.QueryContext(ctx, `
-		SELECT id, user_id, token, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at, vault_token_dead_at
+		SELECT id, user_id, token, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at, vault_token_dead_at, vault_token_lease_end
 		FROM signer_web_sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC`,
 		userID, formatTime(now))
 	if err != nil {
@@ -1710,11 +1715,11 @@ func (ss *SQLiteStorage) ListUserSessions(ctx context.Context, userID string) ([
 	var sessions []*UserSession
 	for rows.Next() {
 		session := &UserSession{}
-		var vaultToken, lastActivity, expiresAt, createdAt, vaultDeadAt sql.NullString
+		var vaultToken, lastActivity, expiresAt, createdAt, vaultDeadAt, vaultLeaseEnd sql.NullString
 		var rememberDevice int
 
 		if err := rows.Scan(&session.ID, &session.UserID, &session.Token, &vaultToken,
-			&session.UserAgent, &session.IPAddress, &rememberDevice, &lastActivity, &expiresAt, &createdAt, &vaultDeadAt); err != nil {
+			&session.UserAgent, &session.IPAddress, &rememberDevice, &lastActivity, &expiresAt, &createdAt, &vaultDeadAt, &vaultLeaseEnd); err != nil {
 			return nil, err
 		}
 
@@ -1731,6 +1736,10 @@ func (ss *SQLiteStorage) ListUserSessions(ctx context.Context, userID string) ([
 		}
 		if createdAt.Valid {
 			session.CreatedAt = parseTime(createdAt.String)
+		}
+		if vaultLeaseEnd.Valid {
+			t := parseTime(vaultLeaseEnd.String)
+			session.VaultTokenLeaseEnd = &t
 		}
 		if vaultDeadAt.Valid {
 			t := parseTime(vaultDeadAt.String)
@@ -3209,7 +3218,13 @@ func (ss *SQLiteStorage) UpdateUserSessionActivity(ctx context.Context, id strin
 
 func (ss *SQLiteStorage) UpdateUserSessionVaultToken(ctx context.Context, id, vaultToken string) error {
 	_, err := ss.db.ExecContext(ctx, `
-		UPDATE signer_web_sessions SET vault_token = ?, vault_token_dead_at = NULL WHERE id = ?`, nullStr(vaultToken), id)
+		UPDATE signer_web_sessions SET vault_token = ?, vault_token_dead_at = NULL, vault_token_lease_end = NULL WHERE id = ?`, nullStr(vaultToken), id)
+	return err
+}
+
+func (ss *SQLiteStorage) SetUserSessionVaultLeaseEnd(ctx context.Context, id, vaultToken string, end time.Time) error {
+	_, err := ss.db.ExecContext(ctx, `
+		UPDATE signer_web_sessions SET vault_token_lease_end = ? WHERE id = ? AND vault_token = ?`, formatTime(end), id, vaultToken)
 	return err
 }
 

@@ -1,8 +1,12 @@
 package api
 
 import (
+	"bytes"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -117,26 +121,85 @@ func TestRefreshUserVaultTokens_DeadSessionSkipped(t *testing.T) {
 	}
 }
 
-// A renew that 403s marks the session's VaultTokenDeadAt so later passes skip it.
-func TestRefreshUserVaultTokens_ForbiddenMarksDead(t *testing.T) {
+// A 403 marks a token dead only once its lease has ended; before that, or with
+// no known end, Vault may be the one that is wrong.
+func TestRefreshUserVaultTokens_RefusalNeedsProof(t *testing.T) {
 	srv := fakeVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		w.Write([]byte(`{"errors":["permission denied"]}`))
 	})
+	for name, c := range map[string]struct {
+		end  time.Duration // from now; 0 = unknown
+		dead bool
+	}{
+		"lease still running": {time.Hour, false},
+		"just ended":          {-time.Minute, false},
+		"ended":               {-2 * time.Hour, true},
+		"unknown":             {0, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, store := testHandler(t)
+			h.vaultClient = mustVaultClient(t, srv.URL)
+			createUserWithSession(t, store, "u", "tok", time.Now().Add(time.Hour), nil)
+			if c.end != 0 {
+				if err := store.SetUserSessionVaultLeaseEnd(t.Context(), "u-sess", "tok", time.Now().Add(c.end)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 { // a second refusal adds no proof
+				h.refreshUserVaultTokens(t.Context())
+			}
+			sess, err := store.GetUserSession(t.Context(), "u-sess")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := sess.VaultTokenDeadAt != nil; got != c.dead {
+				t.Errorf("dead = %v, want %v", got, c.dead)
+			}
+			if c.end == 0 && (sess.VaultTokenLeaseEnd == nil || time.Until(*sess.VaultTokenLeaseEnd) < 71*time.Hour) {
+				t.Errorf("lease end = %v, want about 72h from now", sess.VaultTokenLeaseEnd)
+			}
+		})
+	}
+}
 
+// Vault refusing everybody for a while keeps nobody out afterwards.
+func TestRefreshUserVaultTokens_VaultOutageMarksNobody(t *testing.T) {
+	var refuse atomic.Bool
+	var renewed atomic.Int32
+	srv := fakeVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if refuse.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		renewed.Add(1)
+		w.Write([]byte(`{"auth":{"lease_duration":86400}}`))
+	})
 	h, store := testHandler(t)
 	h.vaultClient = mustVaultClient(t, srv.URL)
-
-	createUserWithSession(t, store, "user-will-die", "tok-will-die", time.Now().Add(time.Hour), nil)
-
-	h.refreshUserVaultTokens(t.Context())
-
-	sess, err := store.GetUserSession(t.Context(), "user-will-die-sess")
-	if err != nil {
-		t.Fatalf("GetUserSession: %v", err)
+	const users = 30
+	for i := range users {
+		id := "u" + strconv.Itoa(i)
+		createUserWithSession(t, store, id, "tok-"+id, time.Now().Add(time.Hour), nil)
 	}
-	if sess.VaultTokenDeadAt == nil {
-		t.Error("VaultTokenDeadAt is nil after a 403 renew, want it set")
+	h.refreshUserVaultTokens(t.Context()) // learns the leases
+
+	logs := &bytes.Buffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	refuse.Store(true)
+	h.refreshUserVaultTokens(t.Context())
+	h.refreshUserVaultTokens(t.Context())
+	if n := strings.Count(logs.String(), "suspect Vault, not the tokens"); n != 2 {
+		t.Errorf("%d alarms in two passes, want one each", n)
+	}
+
+	refuse.Store(false)
+	renewed.Store(0)
+	h.refreshUserVaultTokens(t.Context())
+	if n := renewed.Load(); n != users {
+		t.Errorf("%d of %d tokens tried after Vault recovered", n, users)
 	}
 }
 
@@ -189,6 +252,12 @@ func TestRefreshUserVaultTokens_MarksEverySessionWithTheToken(t *testing.T) {
 		ID: "second", UserID: "u", VaultToken: "tok", ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now(),
 	}); err != nil {
 		t.Fatal(err)
+	}
+
+	for _, id := range []string{"u-sess", "second"} {
+		if err := store.SetUserSessionVaultLeaseEnd(t.Context(), id, "tok", time.Now().Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	h.refreshUserVaultTokens(t.Context())
