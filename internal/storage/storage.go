@@ -645,6 +645,10 @@ type Storage interface {
 	CreateUserSession(ctx context.Context, session *UserSession) error
 	GetUserSession(ctx context.Context, id string) (*UserSession, error)
 	ListUserSessions(ctx context.Context, userID string) ([]*UserSession, error)
+	// GetLatestUserSessionWithVaultToken returns the most recently created
+	// unexpired session for userID that has a non-empty VaultToken, or nil
+	// if none exists.
+	GetLatestUserSessionWithVaultToken(ctx context.Context, userID string) (*UserSession, error)
 	UpdateUserSessionActivity(ctx context.Context, id string) error
 	// UpdateUserSessionVaultToken populates the Vault token on an existing
 	// session after an async login completes. Called from the login handler's
@@ -1917,6 +1921,28 @@ func (m *MemoryStorage) ListUserSessions(ctx context.Context, userID string) ([]
 		}
 	}
 	return sessions, nil
+}
+
+func (m *MemoryStorage) GetLatestUserSessionWithVaultToken(ctx context.Context, userID string) (*UserSession, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	now := time.Now()
+	var latest *UserSession
+	for _, session := range m.userSessionsByUser[userID] {
+		if session.VaultToken == "" || !now.Before(session.ExpiresAt) {
+			continue
+		}
+		if latest == nil || session.CreatedAt.After(latest.CreatedAt) {
+			latest = session
+		}
+	}
+	if latest == nil {
+		return nil, nil
+	}
+	// Snapshot copy — see GetUserSession for why the live pointer is not returned.
+	sessionCopy := *latest
+	return &sessionCopy, nil
 }
 
 func (m *MemoryStorage) UpdateUserSessionActivity(ctx context.Context, id string) error {

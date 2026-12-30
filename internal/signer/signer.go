@@ -1372,35 +1372,21 @@ func (s *Signer) GetCosignListener(userID string) string {
 }
 
 // lookupVaultTokenForKey returns the vault_token of an active web session
-// belonging to the owner of the given key. Empty string if the owner has
-// no active web session, or if the key isn't found. Called at NIP-46
-// connect time so that FROST-key sign_event dispatch (P4d) has the
-// token available without needing the user's web tab active per-signature.
-//
-// Non-FROST keys don't need this but we do it unconditionally because
-// (a) it's cheap, (b) uniform behavior, (c) future signing flows that
-// touch Vault (e.g. per-signature share re-derivation for P5 refresh)
-// will benefit.
+// belonging to the owner of the given key, for FROST-user keys only. Empty
+// string for any other key type, if the owner has no qualifying session, or
+// if the key isn't found. Called at NIP-46 connect time so that FROST-key
+// sign_event dispatch (P4d) has the token available without needing the
+// user's web tab active per-signature.
 func (s *Signer) lookupVaultTokenForKey(ctx context.Context, targetPubkey string) string {
 	key, err := s.storage.GetKeyByPubkey(ctx, targetPubkey)
-	if err != nil || key == nil || key.OwnerID == "" {
+	if err != nil || key == nil || key.OwnerID == "" || key.KeyType != storage.KeyTypeFrostUser {
 		return ""
 	}
-	sessions, err := s.storage.ListUserSessions(ctx, key.OwnerID)
-	if err != nil || len(sessions) == 0 {
+	session, err := s.storage.GetLatestUserSessionWithVaultToken(ctx, key.OwnerID)
+	if err != nil || session == nil {
 		return ""
 	}
-	now := time.Now()
-	for _, us := range sessions {
-		if us.VaultToken == "" {
-			continue
-		}
-		if us.ExpiresAt.Before(now) {
-			continue
-		}
-		return us.VaultToken
-	}
-	return ""
+	return session.VaultToken
 }
 
 func (s *Signer) handleGetRelays() (string, error) {
