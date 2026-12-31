@@ -14,7 +14,8 @@ import type {
   KeyPermissions,
   UpdateKeyRequest,
   PendingRequest,
-  App,
+  AppGrant,
+  ConnectedApp,
   FrostKey,
   DashboardStats,
   ApiError,
@@ -451,12 +452,23 @@ class ApiClient {
   }
 
   // App endpoints
-  async listApps(): Promise<App[]> {
-    return this.fetch('/apps');
+  /** Every app with access to one of the account's keys. Fails if any key's
+   * list fails: a list with a gap would look complete. */
+  async listApps(): Promise<ConnectedApp[]> {
+    const keys = (await this.listKeys()) ?? [];
+    const lists = await Promise.all(
+      keys.map(async (key) => {
+        const grants = await this.fetch<AppGrant[]>(`/keys/${encodeURIComponent(key.id)}/permissions`);
+        return grants.map((grant) => ({ ...grant, key }));
+      }),
+    );
+    return lists.flat();
   }
 
-  async revokeApp(id: string): Promise<void> {
-    return this.fetch(`/apps/${id}`, { method: 'DELETE' });
+  async revokeApp(keyId: string, appPubkey: string): Promise<void> {
+    return this.fetch(`/keys/${encodeURIComponent(keyId)}/permissions/${encodeURIComponent(appPubkey)}`, {
+      method: 'DELETE',
+    });
   }
 
   // FROST endpoints

@@ -2,19 +2,25 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import apiClient, { ApiRequestError } from '../api/client';
 import { useSignerAuth } from '../hooks/useSignerAuth';
-import type { App } from '../types/api';
+import type { ConnectedApp } from '../types/api';
+import { accessUntil, appName, day, keyName, mayDo, newestFirst, removeQuestion } from '../lib/connectedApps';
 
 export function AppsPage() {
   const queryClient = useQueryClient();
 
-  const { data: apps, isLoading } = useQuery({
+  const {
+    data: apps,
+    isLoading,
+    error,
+    refetch,
+  } = useQuery({
     queryKey: ['apps'],
     queryFn: () => apiClient.listApps(),
   });
 
   const revokeMutation = useMutation({
-    mutationFn: (id: string) => apiClient.revokeApp(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['apps'] }),
+    mutationFn: (app: ConnectedApp) => apiClient.revokeApp(app.key.id, app.user_pubkey),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ['apps'] }),
   });
 
   return (
@@ -25,28 +31,53 @@ export function AppsPage() {
 
       <ConnectAppForm />
 
+      {revokeMutation.isError && (
+        <div className="auth-error" role="alert">
+          The app still has access: removing it did not work ({(revokeMutation.error as Error).message}). Please try
+          again.
+        </div>
+      )}
+
       {isLoading ? (
         <div className="loading-container">
           <div className="spinner" />
         </div>
-      ) : apps && apps.length > 0 ? (
-        <div className="card">
+      ) : error || !apps ? (
+        <div className="card" role="alert">
+          <p>
+            Your connected apps could not be loaded, so this page cannot say which apps have access
+            {error ? ` (${(error as Error).message})` : ''}.
+          </p>
+          <button type="button" className="btn btn-secondary" onClick={() => void refetch()}>
+            Try again
+          </button>
+        </div>
+      ) : apps.length > 0 ? (
+        <div className="card" style={{ overflowX: 'auto' }}>
+          <p style={{ color: 'var(--signer-text-muted)', fontSize: '14px', marginTop: 0 }}>
+            These apps can use your keys. The name is what the app called itself, so go by when it was connected and
+            last used too. Remove any you do not recognise; an app you still use can be connected again.
+          </p>
           <table className="table">
             <thead>
               <tr>
-                <th>Name</th>
-                <th>Keys</th>
-                <th>Permissions</th>
-                <th>Last Used</th>
-                <th>Actions</th>
+                <th>App</th>
+                <th>Access</th>
+                <th>Key</th>
+                <th>May do</th>
+                <th>Connected</th>
+                <th>Last used</th>
+                <th>Until</th>
               </tr>
             </thead>
             <tbody>
-              {apps.map((app) => (
+              {newestFirst(apps).map((app) => (
                 <AppRow
-                  key={app.id}
+                  key={`${app.key.id}:${app.user_pubkey}`}
                   app={app}
-                  onRevoke={() => revokeMutation.mutate(app.id)}
+                  onRevoke={() => {
+                    if (window.confirm(removeQuestion(app))) revokeMutation.mutate(app);
+                  }}
                   loading={revokeMutation.isPending}
                 />
               ))}
@@ -58,7 +89,7 @@ export function AppsPage() {
           <div className="empty-state">
             <div className="empty-state-icon">📱</div>
             <div className="empty-state-title">No Connected Apps</div>
-            <p>When you connect apps to your keys, they will appear here.</p>
+            <p>No app has access to your keys.</p>
           </div>
         </div>
       )}
@@ -149,50 +180,34 @@ function ConnectAppForm() {
   );
 }
 
-function AppRow({
-  app,
-  onRevoke,
-  loading,
-}: {
-  app: App;
-  onRevoke: () => void;
-  loading: boolean;
-}) {
-  const lastUsed = app.last_used
-    ? new Date(app.last_used).toLocaleDateString()
-    : 'Never';
-
+// The button stands beside the name, so a phone shows it without scrolling.
+function AppRow({ app, onRevoke, loading }: { app: ConnectedApp; onRevoke: () => void; loading: boolean }) {
+  const name = appName(app);
   return (
     <tr>
       <td>
-        <div>
-          <div style={{ fontWeight: 600 }}>{app.name}</div>
-          <div style={{ fontSize: '12px', color: 'var(--signer-text-muted)', fontFamily: 'monospace' }}>
-            {app.pubkey.slice(0, 16)}...
-          </div>
+        <div style={{ fontWeight: 600 }}>{name}</div>
+        {app.app_url && <div style={{ fontSize: '12px' }}>{app.app_url}</div>}
+        <div style={{ fontSize: '12px', color: 'var(--signer-text-muted)', fontFamily: 'monospace' }}>
+          {app.user_pubkey.slice(0, 16)}...
         </div>
       </td>
-      <td>{app.keys.length} key(s)</td>
-      <td>
-        <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-          {app.permissions.map((perm) => (
-            <span key={perm} className="badge badge-info" style={{ fontSize: '11px' }}>
-              {perm}
-            </span>
-          ))}
-        </div>
-      </td>
-      <td>{lastUsed}</td>
       <td>
         <button
           className="btn btn-danger"
           onClick={onRevoke}
           disabled={loading}
+          aria-label={`Remove ${name}`}
           style={{ padding: '4px 12px' }}
         >
-          Revoke
+          Remove
         </button>
       </td>
+      <td>{keyName(app)}</td>
+      <td>{mayDo(app)}</td>
+      <td>{day(app.created_at) ?? 'Unknown'}</td>
+      <td>{day(app.last_used_at) ?? 'Never'}</td>
+      <td>{accessUntil(app)}</td>
     </tr>
   );
 }

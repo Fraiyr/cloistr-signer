@@ -1,0 +1,77 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import apiClient from '../api/client';
+import type { ConnectedApp, Key } from '../types/api';
+import { accessUntil, appName, day, mayDo, newestFirst } from './connectedApps';
+
+afterEach(() => vi.unstubAllGlobals());
+
+const key = { id: 'k1', name: 'main', pubkey: 'aa' } as Key;
+const app = (over: Partial<ConnectedApp> = {}): ConnectedApp => ({ user_pubkey: 'bb', methods: ['*'], key, ...over });
+
+function serve(routes: Record<string, () => Response>) {
+  const mock = vi.fn(async (url: string, init?: RequestInit) => {
+    const hit = routes[`${init?.method ?? 'GET'} ${url}`];
+    // What the server answers on a route it does not have: the web page.
+    return hit ? hit() : new Response('<!DOCTYPE html>', { status: 200 });
+  });
+  vi.stubGlobal('fetch', mock);
+  return mock;
+}
+const json = (v: unknown) => () => new Response(JSON.stringify(v), { status: 200 });
+
+describe('connected apps come from the grants on each key', () => {
+  it('lists the apps of every key', async () => {
+    serve({
+      'GET /api/v1/keys': json([key, { ...key, id: 'k2' }]),
+      'GET /api/v1/keys/k1/permissions': json([{ user_pubkey: 'x', methods: ['*'] }]),
+      'GET /api/v1/keys/k2/permissions': json([{ user_pubkey: 'y', methods: ['*'] }]),
+    });
+    const got = await apiClient.listApps();
+    expect(got.map((a) => [a.key.id, a.user_pubkey])).toEqual([['k1', 'x'], ['k2', 'y']]);
+  });
+
+  it('fails when one key cannot be read, rather than show a shorter list', async () => {
+    serve({
+      'GET /api/v1/keys': json([key, { ...key, id: 'k2' }]),
+      'GET /api/v1/keys/k1/permissions': json([]),
+      'GET /api/v1/keys/k2/permissions': () => new Response('{"error":"down"}', { status: 500 }),
+    });
+    await expect(apiClient.listApps()).rejects.toThrow('down');
+  });
+
+  it('removes one app from one key', async () => {
+    const mock = serve({ 'DELETE /api/v1/keys/k1/permissions/bb': () => new Response(null, { status: 204 }) });
+    await apiClient.revokeApp('k1', 'bb');
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('what a row says', () => {
+  it('prefers the own label, and never leaves the name empty', () => {
+    expect(appName(app({ custom_name: 'Mine', app_name: 'Theirs' }))).toBe('Mine');
+    expect(appName(app({ app_name: 'Theirs' }))).toBe('Theirs');
+    expect(appName(app())).toBe('Unnamed app');
+  });
+
+  it('says what the app may do', () => {
+    expect(mayDo(app())).toMatch(/^Everything/);
+    expect(mayDo(app({ methods: ['sign_event', 'nip44_decrypt'], allowed_kinds: [1, 7] }))).toBe(
+      'Sign (kinds 1, 7 only), Read private messages',
+    );
+    expect(mayDo(app({ methods: ['some_new_method'] }))).toBe('some_new_method');
+    expect(mayDo(app({ methods: null }))).toBe('See your public key');
+  });
+
+  it('tells ended, dated and open-ended access apart', () => {
+    const now = new Date('2026-12-31T00:00:00Z');
+    expect(accessUntil(app(), now)).toBe('No end date');
+    expect(accessUntil(app({ expires_at: '2026-12-30T00:00:00Z' }), now)).toBe('Ended');
+    expect(accessUntil(app({ expires_at: '2027-01-30T12:00:00Z' }), now)).toBe(day('2027-01-30T12:00:00Z'));
+    expect(day('0001-01-01T00:00:00Z')).toBeNull();
+  });
+
+  it('puts the newest connection first', () => {
+    const got = newestFirst([app({ created_at: '2026-01-01' }), app({ created_at: '2026-12-01' })]);
+    expect(got[0].created_at).toBe('2026-12-01');
+  });
+});
