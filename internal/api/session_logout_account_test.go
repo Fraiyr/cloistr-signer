@@ -17,7 +17,7 @@ func TestSessionLogout_NamedAccount(t *testing.T) {
 	first, second, threshold := strings.Repeat("a1", 32), strings.Repeat("a2", 32), strings.Repeat("a3", 32)
 	stranger := strings.Repeat("bb", 32)
 	for name, tc := range map[string]struct {
-		account string
+		account string // the first is what the answer names
 		ended   bool
 	}{
 		"nobody named":       {"", true},
@@ -27,7 +27,8 @@ func TestSessionLogout_NamedAccount(t *testing.T) {
 		"a threshold key":    {threshold, true},
 		"another's key":      {stranger, false},
 		"another's by share": {strings.Repeat("cc", 32), false},
-		"not a key":          {"x", false},
+		"none of several":    {stranger + "&account=" + strings.Repeat("dd", 32), false},
+		"one of several":     {second + "&account=" + stranger, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, store := testHandler(t)
@@ -48,7 +49,11 @@ func TestSessionLogout_NamedAccount(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			req := httptest.NewRequest(http.MethodPost, "/api/v1/users/session/logout?account="+tc.account, nil)
+			query, first := "", strings.ToLower(strings.Split(tc.account, "&")[0])
+			if tc.account != "" {
+				query = "?account=" + tc.account
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/users/session/logout"+query, nil)
 			req.AddCookie(&http.Cookie{Name: "auth_token", Value: token})
 			rec := httptest.NewRecorder()
 			h.handleSessionLogout(rec, req)
@@ -61,7 +66,7 @@ func TestSessionLogout_NamedAccount(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.ended {
-				if rec.Code != http.StatusOK || len(left) != 0 || len(rec.Result().Cookies()) == 0 || answer["account"] != strings.ToLower(tc.account) {
+				if rec.Code != http.StatusOK || len(left) != 0 || len(rec.Result().Cookies()) == 0 || answer["account"] != first {
 					t.Errorf("status %d, %d sessions left, %d cookies, answer %v", rec.Code, len(left), len(rec.Result().Cookies()), answer)
 				}
 				return
@@ -70,5 +75,29 @@ func TestSessionLogout_NamedAccount(t *testing.T) {
 				t.Errorf("status %d, %d sessions left, %d cookies touched, answer %v", rec.Code, len(left), len(rec.Result().Cookies()), answer)
 			}
 		})
+	}
+}
+
+// The match counts wherever it stands, and a malformed request changes nothing.
+func TestSessionLogout_NamesAreChecked(t *testing.T) {
+	h, store := testHandler(t)
+	key := seedUserAndKey(t, store)
+	token := makeSessionToken(t, h, testUserIDSess)
+	own, stranger := "account="+key.Pubkey, "account="+strings.Repeat("bb", 32)
+	post := func(query string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/users/session/logout?"+query, nil)
+		req.AddCookie(&http.Cookie{Name: "auth_token", Value: token})
+		rec := httptest.NewRecorder()
+		h.handleSessionLogout(rec, req)
+		return rec
+	}
+	for _, query := range []string{"account=", "account=x", own + "&account=", own + "&account=" + strings.Repeat("zz", 32), own + strings.Repeat("&"+stranger, 20)} {
+		if rec := post(query); rec.Code != http.StatusBadRequest || len(rec.Result().Cookies()) != 0 {
+			t.Errorf("%.40s: status %d, %d cookies touched; want 400, 0", query, rec.Code, len(rec.Result().Cookies()))
+		}
+	}
+	rec := post(stranger + "&" + own)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), key.Pubkey) {
+		t.Errorf("own key named second: status %d: %s", rec.Code, rec.Body)
 	}
 }

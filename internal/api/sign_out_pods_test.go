@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
@@ -104,7 +106,7 @@ func TestSignOutSweep(t *testing.T) {
 	a, b, _, _, regB, keys := twoPods(t)
 	regB.peers = nil // the message goes nowhere
 	done := map[string]time.Time{}
-	a.sweepSignOuts(t.Context(), done)
+	a.sweepSignOuts(t.Context(), done, time.Now().Add(-time.Hour))
 	if !a.signer.IsKeyLoaded(keys[0]) {
 		t.Fatal("unloaded although nobody signed out")
 	}
@@ -112,7 +114,7 @@ func TestSignOutSweep(t *testing.T) {
 	if !a.signer.IsKeyLoaded(keys[0]) {
 		t.Fatal("setup: the message was not lost")
 	}
-	a.sweepSignOuts(t.Context(), done)
+	a.sweepSignOuts(t.Context(), done, time.Now().Add(-time.Hour))
 	if a.signer.IsKeyLoaded(keys[0]) {
 		t.Error("still loaded after the sweep")
 	}
@@ -123,11 +125,11 @@ func TestSignOutSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.signer.RegisterKey(keys[0], strings.Repeat("11", 32))
-	a.sweepSignOuts(t.Context(), done)
+	a.sweepSignOuts(t.Context(), done, time.Now().Add(-time.Hour))
 	if err := a.storage.RecordSignOut(t.Context(), "u"); err != nil {
 		t.Fatal(err)
 	}
-	a.sweepSignOuts(t.Context(), done)
+	a.sweepSignOuts(t.Context(), done, time.Now().Add(-time.Hour))
 	if !a.signer.IsKeyLoaded(keys[0]) {
 		t.Error("the key of a user who signed in again was unloaded")
 	}
@@ -182,4 +184,49 @@ func TestRecovery_BothPods(t *testing.T) {
 	if f.h.signer.IsKeyLoaded(pk) || other.signer.IsKeyLoaded(pk) {
 		t.Errorf("still loaded: here %v, on the other replica %v", f.h.signer.IsKeyLoaded(pk), other.signer.IsKeyLoaded(pk))
 	}
+}
+
+// After an outage longer than the usual look back, the sweep still sees what
+// happened meanwhile.
+func TestRunSignOutSweep_AfterAnOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, store := testHandler(t)
+		out := &outageStore{Storage: store}
+		h.storage = out
+		if err := store.CreateUser(t.Context(), &storage.User{ID: "u", Username: "u", Role: "user"}); err != nil {
+			t.Fatal(err)
+		}
+		pk := addVaultKey(t, store, "u")
+		h.signer.RegisterKey(pk, strings.Repeat("11", 32))
+		ctx, stop := context.WithCancel(t.Context())
+		go h.RunSignOutSweep(ctx)
+		time.Sleep(time.Minute)
+		out.down.Store(true)
+		if err := store.RecordSignOut(t.Context(), "u"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Hour)
+		if !h.signer.IsKeyLoaded(pk) {
+			t.Fatal("setup: the sweep read the record during the outage")
+		}
+		out.down.Store(false)
+		time.Sleep(time.Minute)
+		if h.signer.IsKeyLoaded(pk) {
+			t.Error("the sign-out during the outage was missed")
+		}
+		stop()
+		synctest.Wait()
+	})
+}
+
+type outageStore struct {
+	storage.Storage
+	down atomic.Bool
+}
+
+func (s *outageStore) SignOuts(ctx context.Context, since time.Time) (map[string]time.Time, error) {
+	if s.down.Load() {
+		return nil, errors.New("database down")
+	}
+	return s.Storage.SignOuts(ctx, since)
 }

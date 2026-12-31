@@ -64,10 +64,14 @@ func (h *Handler) relockIfSignedOut(ctx context.Context, userID string) bool {
 // RunSignOutSweep applies recorded sign-outs until ctx ends.
 func (h *Handler) RunSignOutSweep(ctx context.Context) {
 	done := map[string]time.Time{}
+	last := time.Now()
 	t := time.NewTicker(signOutSweepEvery)
 	defer t.Stop()
 	for {
-		h.sweepSignOuts(ctx, done)
+		// From the last read that worked: a long outage must not hide a sign-out.
+		if now := time.Now(); h.sweepSignOuts(ctx, done, last.Add(-signOutSweepBack)) {
+			last = now
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -77,15 +81,17 @@ func (h *Handler) RunSignOutSweep(ctx context.Context) {
 }
 
 // sweepSignOuts drops the keys of users who signed out everywhere and have not
-// signed in again. done holds the sign-outs dealt with already.
-func (h *Handler) sweepSignOuts(ctx context.Context, done map[string]time.Time) {
+// signed in again. done holds the sign-outs dealt with already. It returns false
+// if the record, or somebody's sessions, could not be read.
+func (h *Handler) sweepSignOuts(ctx context.Context, done map[string]time.Time, since time.Time) bool {
 	ctx, cancel := context.WithTimeout(ctx, signOutSweepEvery)
 	defer cancel()
-	outs, err := h.storage.SignOuts(ctx, time.Now().Add(-signOutSweepBack))
+	outs, err := h.storage.SignOuts(ctx, since)
 	if err != nil {
 		slog.Warn("sign-out sweep: cannot read the record", "error", err)
-		return
+		return false
 	}
+	complete := true
 	maps.DeleteFunc(done, func(userID string, _ time.Time) bool { _, ok := outs[userID]; return !ok })
 	for userID, at := range outs {
 		if done[userID].Equal(at) {
@@ -94,6 +100,7 @@ func (h *Handler) sweepSignOuts(ctx context.Context, done map[string]time.Time) 
 		sessions, err := h.storage.ListUserSessions(ctx, userID)
 		if err != nil {
 			slog.Warn("sign-out sweep: cannot list sessions; trying again", "user_id", userID, "error", err)
+			complete = false
 			continue
 		}
 		if len(sessions) == 0 {
@@ -101,4 +108,5 @@ func (h *Handler) sweepSignOuts(ctx context.Context, done map[string]time.Time) 
 		}
 		done[userID] = at
 	}
+	return complete
 }

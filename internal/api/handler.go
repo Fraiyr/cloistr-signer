@@ -2660,19 +2660,33 @@ func (h *Handler) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 		h.errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	claims, err := h.validateAuthHeader(r)
-
 	// In the address, not in a header: a page signs out while it closes, and a
-	// preflight could lose that request.
-	account := strings.ToLower(r.URL.Query().Get("account"))
-	if err == nil && account != "" {
-		own, ownErr := h.isAccountPubkey(r.Context(), claims.UserID, account)
-		if ownErr != nil {
-			slog.Error("session logout: check the named account", "user_id", claims.UserID, "error", ownErr)
+	// preflight could lose that request. A page may know several of the person's
+	// keys. A name that is no key is never read as "no name": without a name the
+	// session of whoever is signed in ends.
+	names, named := r.URL.Query()["account"]
+	if len(names) > maxNamedAccounts {
+		h.errorResponse(w, http.StatusBadRequest, "too many accounts named")
+		return
+	}
+	for i, name := range names {
+		if b, err := hex.DecodeString(name); err != nil || len(b) != 32 {
+			h.errorResponse(w, http.StatusBadRequest, "account must be a pubkey of 64 hex characters")
+			return
+		}
+		names[i] = strings.ToLower(name)
+	}
+	claims, err := h.validateAuthHeader(r)
+	account := ""
+	if err == nil && named {
+		var matchErr error
+		account, matchErr = h.matchAccount(r.Context(), claims.UserID, names)
+		if matchErr != nil {
+			slog.Error("session logout: check the named account", "user_id", claims.UserID, "error", matchErr)
 			h.errorResponse(w, http.StatusInternalServerError, "could not end the session")
 			return
 		}
-		if !own {
+		if account == "" {
 			h.errorResponseCode(w, http.StatusConflict, "account_mismatch", "somebody else is signed in here")
 			return
 		}
@@ -2682,7 +2696,7 @@ func (h *Handler) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 	done := func() {
 		h.clearBrowserCookies(w, r, claims)
 		answer := map[string]string{"message": "signed out of this session"}
-		if err == nil && account != "" {
+		if account != "" {
 			answer["account"] = account
 		}
 		h.jsonResponse(w, http.StatusOK, answer)
@@ -2700,25 +2714,37 @@ func (h *Handler) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 	done()
 }
 
-// isAccountPubkey reports whether pubkey is one userID is known by: any of their
-// keys, threshold keys included, or with no keys the derived identity.
-func (h *Handler) isAccountPubkey(ctx context.Context, userID, pubkey string) (bool, error) {
+const maxNamedAccounts = 20
+
+// matchAccount returns the first of names that userID is known by, or "": any of
+// their keys, threshold keys included, or with no keys the derived identity.
+func (h *Handler) matchAccount(ctx context.Context, userID string, names []string) (string, error) {
+	own := map[string]bool{}
 	keys, err := h.storage.ListKeys(ctx, userID)
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	if slices.ContainsFunc(keys, func(k *storage.Key) bool { return k.Pubkey == pubkey }) {
-		return true, nil
+	for _, k := range keys {
+		own[k.Pubkey] = true
 	}
 	threshold, err := h.storage.ListFrostKeysByOwner(ctx, userID)
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	if slices.ContainsFunc(threshold, func(k *storage.FrostKey) bool { return k.Pubkey == pubkey }) {
-		return true, nil
+	for _, k := range threshold {
+		own[k.Pubkey] = true
 	}
 	identity, err := h.identityPubkey(ctx, userID)
-	return err == nil && identity == pubkey, err
+	if err != nil {
+		return "", err
+	}
+	own[identity] = true
+	for _, name := range names {
+		if own[name] {
+			return name, nil
+		}
+	}
+	return "", nil
 }
 
 // EndSession signs userID out of one session: the session, its Vault token and
