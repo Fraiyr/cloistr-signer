@@ -5,7 +5,7 @@ import apiClient from '../api/client';
 import type { PasskeyRegistrationFinishRequest, LightningKey } from '../types/api';
 
 export function SettingsPage() {
-  const { user, logout, logoutEverywhere } = useSignerAuth();
+  const { user, logout, logoutEverywhere, forgetSignIn } = useSignerAuth();
   const [everywhereFailed, setEverywhereFailed] = useState(false);
 
   return (
@@ -104,7 +104,7 @@ export function SettingsPage() {
         <ExportKeyCard username={user?.username ?? ''} mfaEnabled={!!user?.mfa_enabled} />
 
         {/* Delete account */}
-        <DeleteAccountCard username={user?.username ?? ''} mfaEnabled={!!user?.mfa_enabled} onDeleted={logout} />
+        <DeleteAccountCard username={user?.username ?? ''} mfaEnabled={!!user?.mfa_enabled} onDeleted={forgetSignIn} />
       </div>
     </div>
   );

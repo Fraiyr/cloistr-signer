@@ -147,11 +147,14 @@ func (h *Handler) deleteAccount(ctx context.Context, userID string) (accountDele
 		h.signer.UnregisterKey(k.Pubkey)
 		h.forgetKeyLocation(ctx, k.Pubkey)
 	}
-	if h.forward != nil && len(keys) > 0 {
+	if h.forward != nil && len(keys)+len(threshold) > 0 {
 		// Best effort: the replica holding a key in memory drops it now;
 		// if this misses, it evicts on next use or restart.
 		pks := make([]string, 0, len(keys))
 		for _, k := range keys {
+			pks = append(pks, k.Pubkey)
+		}
+		for _, k := range threshold {
 			pks = append(pks, k.Pubkey)
 		}
 		h.forward.evictRemote(ctx, pks)

@@ -686,6 +686,7 @@ func TestStaySignedIn_SignOutClearsHalfCookie(t *testing.T) {
 		resp, _ := f.browserLogin(t, "30d")
 		req := httptest.NewRequest(tc.method, "/", nil)
 		req.Header.Set("Authorization", "Bearer "+resp.Token)
+		req.AddCookie(&http.Cookie{Name: "auth_token", Value: resp.Token})
 		rr := httptest.NewRecorder()
 		tc.call(rr, req)
 		if rr.Code != http.StatusOK {
@@ -717,6 +718,7 @@ func TestStaySignedIn_RevokeSessionsDropsSeals(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodDelete, "/api/v1/users/sessions", nil)
 	req.Header.Set("Authorization", "Bearer "+resp.Token)
+	req.AddCookie(&http.Cookie{Name: "auth_token", Value: resp.Token})
 	rr := httptest.NewRecorder()
 	f.h.handleUserSessions(rr, req)
 	if rr.Code != http.StatusOK {

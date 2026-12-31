@@ -1,10 +1,14 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
 // Ann's page works with her own token; the browser's cookie may be hers, that of
@@ -94,6 +98,78 @@ func TestSharedCookie(t *testing.T) {
 			if got := call(route.handler, route.method, mine, mine); got == nil || got.MaxAge >= 0 {
 				t.Errorf("her own cookie was not cleared: %v", got)
 			}
+			mine, _, _ = login()
+			if got := call(route.handler, route.method, mine, ""); got != nil {
+				t.Error("a cookie the request did not carry was cleared")
+			}
+			// She is back before the answer is out: it must not remove the new cookie.
+			mine, _, _ = login()
+			back := &loginDuringSignOut{Storage: f.store, login: func() { login() }}
+			f.h.storage = back
+			got := call(route.handler, route.method, mine, mine)
+			f.h.storage = f.store
+			if !back.done {
+				t.Fatal("setup: nobody signed in meanwhile")
+			}
+			if got != nil {
+				t.Error("the answer removes the cookie of a newer sign-in")
+			}
 		})
+	}
+}
+
+// loginDuringSignOut signs the same person in right after the sign-out has ended
+// their session.
+type loginDuringSignOut struct {
+	storage.Storage
+	login func()
+	done  bool
+}
+
+func (s *loginDuringSignOut) after(err error) error {
+	if err == nil && !s.done {
+		s.done = true
+		s.login()
+	}
+	return err
+}
+
+func (s *loginDuringSignOut) DeleteUserSession(ctx context.Context, id string) error {
+	return s.after(s.Storage.DeleteUserSession(ctx, id))
+}
+
+func (s *loginDuringSignOut) DeleteUserSessions(ctx context.Context, id string) error {
+	return s.after(s.Storage.DeleteUserSessions(ctx, id))
+}
+
+// A caller that sends its token in a header has no cookie to renew: it gets the
+// new token in the answer. A browser does not.
+func TestUserMe_RenewedTokenWithoutCookie(t *testing.T) {
+	f := newStayFixture(t)
+	f.h.config.StaySignedIn.IdleDays = 90
+	resp, _ := f.loginWith(t, f.h, "until_signout", false)
+	session := claimsOf(t, f.h, resp.Token).SessionID
+	me := func(cookie bool) UserResponse {
+		t.Helper()
+		_ = f.store.ExtendUserSession(t.Context(), session, time.Now().Add(10*24*time.Hour))
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Authorization", "Bearer "+resp.Token)
+		if cookie {
+			req.AddCookie(&http.Cookie{Name: "auth_token", Value: resp.Token})
+		}
+		rec := httptest.NewRecorder()
+		f.h.handleUserMe(rec, req)
+		var out UserResponse
+		if err := json.NewDecoder(rec.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	got := me(false).Renewed
+	if got == nil || claimsOf(t, f.h, got.Token).SessionID != session || !near(got.ExpiresAt, time.Now().Add(90*24*time.Hour)) {
+		t.Errorf("renewed = %+v, want a token of the same session for 90 days", got)
+	}
+	if me(true).Renewed != nil {
+		t.Error("the token went into the body although the cookie was renewed")
 	}
 }

@@ -133,7 +133,10 @@ func TestSessionLogout_ExpiredSessionsDoNotKeepKeysLoaded(t *testing.T) {
 // dead token still succeeds (sign-out is idempotent).
 func TestSessionLogout_ClearsCookiesAndIsIdempotent(t *testing.T) {
 	f := newTwoSessions(t)
-	rr := f.call(http.MethodPost, "/api/v1/users/session/logout", f.tokA)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/users/session/logout", nil)
+	req.AddCookie(&http.Cookie{Name: "auth_token", Value: f.tokA})
+	rr := httptest.NewRecorder()
+	f.h.handleSessionLogout(rr, req)
 	cleared := map[string]bool{}
 	for _, c := range rr.Result().Cookies() {
 		if c.MaxAge < 0 {
