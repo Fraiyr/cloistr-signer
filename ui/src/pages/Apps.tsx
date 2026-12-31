@@ -9,10 +9,12 @@ import { accessUntil,
   day,
   keyName,
   mayDo,
-  newestFirst,
+  mayDoEverything,
   removeAllQuestion,
   removeFailed,
   removeQuestion,
+  rows,
+  type AppRowData,
 } from '../lib/connectedApps';
 
 export function AppsPage() {
@@ -67,8 +69,9 @@ export function AppsPage() {
       ) : apps.length > 0 ? (
         <div className="card" style={{ overflowX: 'auto' }}>
           <p style={{ color: 'var(--signer-text-muted)', fontSize: '14px', marginTop: 0 }}>
-            These apps can use your keys. The name and address are what the app said about itself. We do not check
-            them, so go by when it was connected and last used too. Remove any you do not recognise.
+            These apps can use your keys. "A Cloistr app" is one of our own pages; we checked its address. For all
+            others, the name and address are what the app said about itself, and we do not check them. Look first at
+            those that may do everything: they were connected with a link. Remove any you do not recognise.
           </p>
           {apps.length > 1 && (
             <button
@@ -96,12 +99,12 @@ export function AppsPage() {
               </tr>
             </thead>
             <tbody>
-              {newestFirst(apps).map((app) => (
+              {rows(apps).map((row) => (
                 <AppRow
-                  key={`${app.key.id}:${app.user_pubkey}`}
-                  app={app}
+                  key={row.id}
+                  row={row}
                   onRevoke={() => {
-                    if (window.confirm(removeQuestion(app))) revokeMutation.mutate([app]);
+                    if (window.confirm(removeQuestion(row))) revokeMutation.mutate(row.apps);
                   }}
                   loading={revokeMutation.isPending}
                 />
@@ -206,7 +209,8 @@ function ConnectAppForm() {
 }
 
 // The button stands beside the name, so a phone shows it without scrolling.
-function AppRow({ app, onRevoke, loading }: { app: ConnectedApp; onRevoke: () => void; loading: boolean }) {
+function AppRow({ row, onRevoke, loading }: { row: AppRowData; onRevoke: () => void; loading: boolean }) {
+  const app = row.shown;
   const name = appName(app);
   return (
     <tr>
@@ -214,14 +218,22 @@ function AppRow({ app, onRevoke, loading }: { app: ConnectedApp; onRevoke: () =>
         <div style={{ fontWeight: 600 }}>
           <bdi>{name}</bdi>
         </div>
-        {clean(app.app_url) && (
+        {app.approved_from ? (
           <div style={{ fontSize: '12px' }}>
-            <bdi>{clean(app.app_url)}</bdi>
+            A Cloistr app{row.apps.length > 1 && `, connected ${row.apps.length} times`}
+          </div>
+        ) : (
+          clean(app.app_url) && (
+            <div style={{ fontSize: '12px' }}>
+              <bdi>{clean(app.app_url)}</bdi>
+            </div>
+          )
+        )}
+        {!app.approved_from && (
+          <div style={{ fontSize: '12px', color: 'var(--signer-text-muted)', fontFamily: 'monospace' }}>
+            {app.user_pubkey.slice(0, 16)}...
           </div>
         )}
-        <div style={{ fontSize: '12px', color: 'var(--signer-text-muted)', fontFamily: 'monospace' }}>
-          {app.user_pubkey.slice(0, 16)}...
-        </div>
       </td>
       <td>
         <button
@@ -235,7 +247,7 @@ function AppRow({ app, onRevoke, loading }: { app: ConnectedApp; onRevoke: () =>
         </button>
       </td>
       <td>{keyName(app)}</td>
-      <td>{mayDo(app)}</td>
+      <td>{mayDoEverything(app) ? <strong style={{ color: 'var(--signer-danger)' }}>{mayDo(app)}</strong> : mayDo(app)}</td>
       <td>{day(app.created_at) ?? 'Unknown'}</td>
       <td>{day(app.last_used_at) ?? 'Never'}</td>
       <td>{accessUntil(app)}</td>

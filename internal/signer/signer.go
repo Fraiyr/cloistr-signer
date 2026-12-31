@@ -865,7 +865,7 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 
 	// Check permissions
 	ctx := context.Background()
-	perm, err := s.storage.GetPermission(ctx, targetPubkey, clientPubkey)
+	perm, err := s.grantFor(ctx, targetPubkey, clientPubkey)
 	if perm == nil && s.evictIfKeyDeleted(ctx, targetPubkey) {
 		// The account was deleted (on this or another replica): its grants
 		// are gone and so is the key. Nothing to answer.
@@ -980,6 +980,13 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 		return
 	}
 
+	// Said plainly, so that the page asks to sign in again instead of failing.
+	if errors.Is(permErr, storage.ErrSignInEnded) {
+		slog.Info("refused: the grant's sign-in has ended", "client", shorten.ID(clientPubkey), "method", request.Method)
+		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, SignInEndedRefusal, useNIP44)
+		return
+	}
+
 	// No permission and no valid bunker secret: refuse. The old path minted a
 	// temporary Methods:["*"] permission when RequireApproval was false, letting
 	// any relay peer sign with any held key.
@@ -1063,6 +1070,30 @@ func (s *Signer) isMethodAllowed(perm *storage.Permission, method string) bool {
 		}
 	}
 	return false
+}
+
+// SignInEndedRefusal is what a page of ours hears once the web sign-in that
+// connected it is over. Our apps match on it: do not change it.
+const SignInEndedRefusal = "this sign-in has ended, sign in again"
+
+// grantFor returns the client's grant on a key. A grant made by a web sign-in is
+// good only while that sign-in lives, however it ended: sign-out, password
+// change, expiry. Looked up for every request, so there is nothing to clean up at
+// a sign-out and nothing another replica could miss. If the session store cannot
+// be asked, the grant counts, as a web session does then.
+func (s *Signer) grantFor(ctx context.Context, keyPubkey, clientPubkey string) (*storage.Permission, error) {
+	perm, err := s.storage.GetPermission(ctx, keyPubkey, clientPubkey)
+	if err != nil || perm.SessionID == "" {
+		return perm, err
+	}
+	_, err = s.storage.GetUserSession(ctx, perm.SessionID)
+	if errors.Is(err, storage.ErrSessionNotFound) {
+		return nil, storage.ErrSignInEnded
+	}
+	if err != nil {
+		slog.Warn("cannot check the sign-in of a grant; allowing the request", "client", shorten.ID(clientPubkey), "error", err)
+	}
+	return perm, nil
 }
 
 // BunkerSecretRefusal is what an app hears when it connects with a link whose

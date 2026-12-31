@@ -201,6 +201,8 @@ func (ss *SQLiteStorage) initSchema() error {
 		-- key's flag never changes), so the index below can cover it.
 		single_grant INTEGER NOT NULL DEFAULT 0,
 		sliding_expiry INTEGER NOT NULL DEFAULT 0,
+		session_id TEXT NOT NULL DEFAULT '',
+		approved_from TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY (key_id, user_pubkey),
 		FOREIGN KEY (key_id) REFERENCES signer_keys(pubkey) ON DELETE CASCADE
 	);
@@ -1439,12 +1441,14 @@ func (ss *SQLiteStorage) setPermission(ctx context.Context, perm *Permission, di
 	// Upsert the new (or returning) client's grant. A revoked row for
 	// this same client is cleared back to active.
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO signer_permissions (key_id, user_pubkey, slot, methods, allowed_kinds, expires_at, policy_id, require_approval, app_name, app_url, app_image, custom_name, created_at, last_used_at, revoked_at, revoked_by, single_grant, sliding_expiry)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+		INSERT INTO signer_permissions (key_id, user_pubkey, slot, methods, allowed_kinds, expires_at, policy_id, require_approval, app_name, app_url, app_image, custom_name, created_at, last_used_at, revoked_at, revoked_by, single_grant, sliding_expiry, session_id, approved_from)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)
 		ON CONFLICT (key_id, user_pubkey) DO UPDATE SET
 			slot = excluded.slot,
 			single_grant = excluded.single_grant,
 			sliding_expiry = excluded.sliding_expiry,
+			session_id = excluded.session_id,
+			approved_from = excluded.approved_from,
 			methods = excluded.methods,
 			allowed_kinds = excluded.allowed_kinds,
 			expires_at = excluded.expires_at,
@@ -1459,7 +1463,7 @@ func (ss *SQLiteStorage) setPermission(ctx context.Context, perm *Permission, di
 		perm.KeyID, perm.UserPubkey, perm.Slot, stringsToJSONArray(perm.Methods), intsToJSONArray(perm.AllowedKinds),
 		nullTimeStr(perm.ExpiresAt), nullStr(perm.PolicyID), boolPtrToInt(perm.RequireApproval),
 		nullStr(perm.AppName), nullStr(perm.AppURL), nullStr(perm.AppImage), nullStr(perm.CustomName),
-		formatTime(perm.CreatedAt), nullTimeStr(perm.LastUsedAt), boolToInt(single), boolToInt(perm.SlidingExpiry))
+		formatTime(perm.CreatedAt), nullTimeStr(perm.LastUsedAt), boolToInt(single), boolToInt(perm.SlidingExpiry), perm.SessionID, perm.ApprovedFrom)
 	if err != nil {
 		if !displaceLive && strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			return ErrSlotOccupied
@@ -1476,10 +1480,10 @@ func (ss *SQLiteStorage) GetPermission(ctx context.Context, keyID, userPubkey st
 	var requireApproval int
 
 	err := ss.db.QueryRowContext(ctx, `
-		SELECT key_id, user_pubkey, slot, methods, allowed_kinds, expires_at, policy_id, require_approval, app_name, app_url, app_image, custom_name, created_at, last_used_at, sliding_expiry
+		SELECT key_id, user_pubkey, slot, methods, allowed_kinds, expires_at, policy_id, require_approval, app_name, app_url, app_image, custom_name, created_at, last_used_at, sliding_expiry, session_id, approved_from
 		FROM signer_permissions WHERE key_id = ? AND user_pubkey = ? AND revoked_at IS NULL`, keyID, userPubkey).
 		Scan(&perm.KeyID, &perm.UserPubkey, &perm.Slot, &methods, &allowedKinds, &expiresAt, &policyID, &requireApproval,
-			&appName, &appURL, &appImage, &customName, &createdAt, &lastUsedAt, &perm.SlidingExpiry)
+			&appName, &appURL, &appImage, &customName, &createdAt, &lastUsedAt, &perm.SlidingExpiry, &perm.SessionID, &perm.ApprovedFrom)
 	if err == sql.ErrNoRows {
 		return nil, ErrNotAuthorized
 	}
@@ -1540,7 +1544,7 @@ func (ss *SQLiteStorage) GetPermission(ctx context.Context, keyID, userPubkey st
 
 func (ss *SQLiteStorage) ListPermissions(ctx context.Context, keyID string) ([]*Permission, error) {
 	rows, err := ss.db.QueryContext(ctx, `
-		SELECT key_id, user_pubkey, slot, methods, allowed_kinds, expires_at, policy_id, require_approval, app_name, app_url, app_image, custom_name, created_at, last_used_at, sliding_expiry
+		SELECT key_id, user_pubkey, slot, methods, allowed_kinds, expires_at, policy_id, require_approval, app_name, app_url, app_image, custom_name, created_at, last_used_at, sliding_expiry, session_id, approved_from
 		FROM signer_permissions WHERE key_id = ? AND revoked_at IS NULL`, keyID)
 	if err != nil {
 		return nil, err
@@ -1554,7 +1558,7 @@ func (ss *SQLiteStorage) ListPermissions(ctx context.Context, keyID string) ([]*
 		var requireApproval int
 
 		if err := rows.Scan(&perm.KeyID, &perm.UserPubkey, &perm.Slot, &methods, &allowedKinds, &expiresAt, &policyID, &requireApproval,
-			&appName, &appURL, &appImage, &customName, &createdAt, &lastUsedAt, &perm.SlidingExpiry); err != nil {
+			&appName, &appURL, &appImage, &customName, &createdAt, &lastUsedAt, &perm.SlidingExpiry, &perm.SessionID, &perm.ApprovedFrom); err != nil {
 			return nil, err
 		}
 

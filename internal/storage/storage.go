@@ -30,7 +30,9 @@ var (
 	// minting a temporary permission with Methods ["*"] and no kind limit. So
 	// a grant whose expiry passes must not be allowed to look like a stranger:
 	// it would be UPGRADED rather than revoked.
-	ErrPermissionExpired    = fmt.Errorf("permission expired: %w", ErrNotAuthorized)
+	ErrPermissionExpired = fmt.Errorf("permission expired: %w", ErrNotAuthorized)
+	// ErrSignInEnded: the grant belonged to a web sign-in that is over.
+	ErrSignInEnded          = fmt.Errorf("the sign-in of this grant has ended: %w", ErrNotAuthorized)
 	ErrSessionNotFound      = errors.New("session not found")
 	ErrPolicyNotFound       = errors.New("policy not found")
 	ErrTokenNotFound        = errors.New("token not found")
@@ -152,6 +154,14 @@ type Permission struct {
 	// a user key stored with no expiry gets a sliding one; a grant given an
 	// explicit expiry does not slide unless the caller sets this.
 	SlidingExpiry bool `json:"sliding_expiry,omitempty"`
+
+	// SessionID is the web sign-in that made this grant, for a page of ours that
+	// connected itself: the grant is good only while that sign-in lives (see
+	// Signer.grantFor). Empty for apps connected by a link or by hand.
+	SessionID string `json:"-"`
+	// ApprovedFrom is the host of the page the grant was approved on, from the
+	// browser's Origin header. Empty if that is not known.
+	ApprovedFrom string `json:"approved_from,omitempty"`
 }
 
 // FleetAccountUsername owns the fleet's automated role keys. The migration that

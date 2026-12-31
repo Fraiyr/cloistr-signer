@@ -81,6 +81,7 @@ type forwardedRequest struct {
 	Authorization string `json:"a,omitempty"`
 	AuthCookie    string `json:"c,omitempty"`
 	Body          []byte `json:"b"`
+	Origin        string `json:"o,omitempty"`
 }
 
 type forwardedResponse struct {
@@ -297,6 +298,9 @@ func (f *forwarder) receive(w http.ResponseWriter, r *http.Request) {
 	inner.Header.Set("Content-Type", "application/json")
 	if fr.Authorization != "" {
 		inner.Header.Set("Authorization", fr.Authorization)
+	}
+	if fr.Origin != "" {
+		inner.Header.Set("Origin", fr.Origin)
 	}
 	if fr.AuthCookie != "" {
 		inner.AddCookie(&http.Cookie{Name: "auth_token", Value: fr.AuthCookie})

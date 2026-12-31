@@ -2,12 +2,15 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
 // A connection to a locked key is refused at once in every case, also when the
@@ -78,5 +81,83 @@ func TestSignOut_DoesNotWaitForVault(t *testing.T) {
 	case <-asked:
 	case <-time.After(5 * time.Second):
 		t.Error("the token was never revoked")
+	}
+}
+
+// A page of ours that connects itself gets access for the length of the sign-in,
+// marked with its address. An app connected in the form by hand stays, also when
+// another replica did the work.
+func TestConnect_BoundToTheSignIn(t *testing.T) {
+	for _, tc := range []struct {
+		name, origin, wantFrom string
+		byHand, forwarded      bool
+		bound                  bool
+	}{
+		{name: "a page of ours", origin: "https://Tasks.cloistr.xyz", wantFrom: "tasks.cloistr.xyz", bound: true},
+		{name: "no address", bound: true},
+		{name: "a foreign address", origin: "https://cloistr.xyz.evil.example", bound: true},
+		{name: "not encrypted", origin: "http://tasks.cloistr.xyz", bound: true},
+		{name: "a page claiming to be by hand", origin: "https://tasks.cloistr.xyz", wantFrom: "tasks.cloistr.xyz", byHand: true, bound: true},
+		{name: "by hand, through another replica", byHand: true, forwarded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, store := testHandler(t)
+			key := seedUserAndKey(t, store)
+			unlockKey(h, key)
+			token := makeSessionToken(t, h, testUserIDSess)
+			body, _ := json.Marshal(map[string]any{"uri": validNostrConnectURI(testClientPubkey, "wss://relay.cloistr.xyz", "TestApp"), "key_id": key.ID, "by_hand": tc.byHand})
+			ctx := t.Context()
+			if tc.forwarded {
+				ctx = context.WithValue(ctx, forwardedCtxKey{}, true)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)).WithContext(ctx)
+			req.Header.Set("Authorization", "Bearer "+token)
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rec := httptest.NewRecorder()
+			h.handleNostrConnectSession(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", rec.Code, rec.Body)
+			}
+			perm, err := store.GetPermission(t.Context(), key.Pubkey, testClientPubkey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if perm.ApprovedFrom != tc.wantFrom || (perm.SessionID != "") != tc.bound {
+				t.Errorf("approved from %q, bound %v; want %q, %v", perm.ApprovedFrom, perm.SessionID != "", tc.wantFrom, tc.bound)
+			}
+		})
+	}
+}
+
+// The list leaves out what gives no access any more.
+func TestListPermissions_WithoutEndedSignIns(t *testing.T) {
+	h, store := testHandler(t)
+	key := seedUserAndKey(t, store)
+	token := makeSessionToken(t, h, testUserIDSess)
+	sessions, err := store.ListUserSessions(t.Context(), testUserIDSess)
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("setup: %d sessions, %v", len(sessions), err)
+	}
+	for client, session := range map[string]string{"linked": "", "page": sessions[0].ID, "old page": "gone"} {
+		if err := store.SetPermission(t.Context(), &storage.Permission{KeyID: key.Pubkey, UserPubkey: client, Methods: []string{"*"}, SessionID: session, ApprovedFrom: "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	h.handleListPermissions(rec, req, key.ID)
+	var got []PermissionResponse
+	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, p := range got {
+		seen[p.UserPubkey] = p.WithSignIn
+	}
+	if with, ok := seen["page"]; len(got) != 2 || !ok || !with || seen["linked"] {
+		t.Errorf("listed (with sign-in?): %v", seen)
 	}
 }

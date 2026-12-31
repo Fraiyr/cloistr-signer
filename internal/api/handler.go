@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -1285,6 +1286,10 @@ type PermissionResponse struct {
 	CreatedAt  *time.Time `json:"created_at,omitempty"`
 	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
 	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	// ApprovedFrom is the Cloistr page that connected itself, e.g.
+	// "tasks.cloistr.xyz"; WithSignIn says that it ends with that sign-in.
+	ApprovedFrom string `json:"approved_from,omitempty"`
+	WithSignIn   bool   `json:"with_sign_in,omitempty"`
 }
 
 func (h *Handler) handleListPermissions(w http.ResponseWriter, r *http.Request, keyID string) {
@@ -1317,6 +1322,16 @@ func (h *Handler) handleListPermissions(w http.ResponseWriter, r *http.Request, 
 		h.errorResponse(w, http.StatusInternalServerError, "failed to list permissions")
 		return
 	}
+	// Without those whose sign-in is over: they give no access any more.
+	if sessions, err := h.storage.ListUserSessions(r.Context(), claims.UserID); err != nil {
+		slog.Warn("list permissions: cannot tell ended sign-ins; listing all", "user_id", claims.UserID, "error", err)
+	} else {
+		live := map[string]bool{"": true}
+		for _, s := range sessions {
+			live[s.ID] = true
+		}
+		perms = slices.DeleteFunc(perms, func(p *storage.Permission) bool { return !live[p.SessionID] })
+	}
 
 	response := make([]PermissionResponse, len(perms))
 	for i, perm := range perms {
@@ -1333,6 +1348,8 @@ func (h *Handler) handleListPermissions(w http.ResponseWriter, r *http.Request, 
 			CreatedAt:    &perm.CreatedAt,
 			LastUsedAt:   perm.LastUsedAt,
 			ExpiresAt:    perm.ExpiresAt,
+			ApprovedFrom: perm.ApprovedFrom,
+			WithSignIn:   perm.SessionID != "",
 		}
 	}
 
@@ -4769,7 +4786,7 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 
 	// The user approved explicitly in this form, so the holder records consent
 	// rather than asking again.
-	fwdBody, _ := json.Marshal(map[string]any{"uri": req.URI, "key_id": req.KeyID, "consent": true})
+	fwdBody, _ := json.Marshal(map[string]any{"uri": req.URI, "key_id": req.KeyID, "consent": true, "by_hand": true})
 	if !h.keyHereOrAnswered(w, r, claims, key, clientPubkey, fwdBody) {
 		return
 	}
@@ -4782,7 +4799,7 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 		// Non-fatal: approve anyway so the user is not blocked.
 	}
 
-	if err := h.approveNostrConnect(r.Context(), key, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
+	if err := h.approveNostrConnect(r, key, "", clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
 		h.setPermissionFailed(w, key.Pubkey, clientPubkey, err)
 		return
 	}
@@ -4806,20 +4823,33 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 // approveNostrConnect stores permission and sends the NIP-46 connect response.
 // It is the shared approval path used by both the manual nostrconnect handler
 // and the SSO auto-approval handler (handleNostrConnectSession).
-func (h *Handler) approveNostrConnect(ctx context.Context, key *storage.Key, clientPubkey, relay, secret, appName, appURL, appImage string) error {
+func (h *Handler) approveNostrConnect(r *http.Request, key *storage.Key, sessionID, clientPubkey, relay, secret, appName, appURL, appImage string) error {
+	ctx := r.Context()
 	perm := &storage.Permission{
-		KeyID:      key.Pubkey,
-		UserPubkey: clientPubkey,
-		Methods:    []string{"connect", "sign_event", "get_public_key", "nip44_encrypt", "nip44_decrypt", "cloistr_ecdh_tag"},
-		AppName:    appName,
-		AppURL:     appURL,
-		AppImage:   appImage,
+		KeyID:        key.Pubkey,
+		UserPubkey:   clientPubkey,
+		Methods:      []string{"connect", "sign_event", "get_public_key", "nip44_encrypt", "nip44_decrypt", "cloistr_ecdh_tag"},
+		AppName:      appName,
+		AppURL:       appURL,
+		AppImage:     appImage,
+		SessionID:    sessionID,
+		ApprovedFrom: h.approvedFrom(r),
 	}
 	if err := h.storage.SetPermission(ctx, perm); err != nil {
 		return err
 	}
 	h.signer.SendNostrConnectResponse(ctx, key.Pubkey, clientPubkey, relay, secret)
 	return nil
+}
+
+// approvedFrom returns the host of the page that made the request, if it is one of
+// ours. The browser sets the Origin header, a page cannot forge it.
+func (h *Handler) approvedFrom(r *http.Request) string {
+	u, err := url.Parse(r.Header.Get("Origin"))
+	if err != nil || u.Scheme != "https" || !isAllowedOrigin(u.Scheme+"://"+u.Host, h.config) {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
 }
 
 // keyHereOrAnswered makes sure that this replica can serve a connection to key,
@@ -4842,7 +4872,7 @@ func (h *Handler) keyHereOrAnswered(w http.ResponseWriter, r *http.Request, clai
 	}
 	if h.forward != nil && !isForwarded(r.Context()) {
 		// Another replica may hold the key (the user's login ran there).
-		fr := forwardedRequest{Authorization: r.Header.Get("Authorization"), Body: fwdBody}
+		fr := forwardedRequest{Authorization: r.Header.Get("Authorization"), Body: fwdBody, Origin: r.Header.Get("Origin")}
 		if c, err := r.Cookie("auth_token"); err == nil {
 			fr.AuthCookie = c.Value
 		}
@@ -4872,6 +4902,7 @@ type NostrConnectSessionRequest struct {
 	URI     string `json:"uri"`               // nostrconnect:// URI from the connecting app
 	KeyID   string `json:"key_id"`            // ID of the signing key to authorize
 	Consent bool   `json:"consent,omitempty"` // If true, record consent and approve on first-time connections
+	ByHand  bool   `json:"by_hand,omitempty"` // Set between replicas only: approved in the connect form
 }
 
 // NostrConnectSessionResponse is returned when consent_required is false (auto-approved).
@@ -5008,6 +5039,14 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// This is how our own pages connect themselves: such a grant ends with the
+	// sign-in that made it. One approved in the connect form, and forwarded here
+	// by the replica that took it, is an app of the user's choice and stays.
+	session := claims.SessionID
+	if req.ByHand && isForwarded(r.Context()) {
+		session = ""
+	}
+
 	// Check consent: does this user already trust this app?
 	hasConsent, err := h.storage.HasAppConsent(r.Context(), claims.UserID, clientPubkey)
 	if err != nil {
@@ -5019,7 +5058,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 	switch {
 	case hasConsent:
 		// Silent re-auth: prior consent exists, approve immediately.
-		if err := h.approveNostrConnect(r.Context(), key, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
+		if err := h.approveNostrConnect(r, key, session, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
 			h.setPermissionFailed(w, key.Pubkey, clientPubkey, err)
 			return
 		}
@@ -5039,7 +5078,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 			slog.Warn("failed to record app consent", "error", err)
 			// Non-fatal: approve anyway so the user is not blocked.
 		}
-		if err := h.approveNostrConnect(r.Context(), key, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
+		if err := h.approveNostrConnect(r, key, session, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
 			h.setPermissionFailed(w, key.Pubkey, clientPubkey, err)
 			return
 		}
@@ -5075,7 +5114,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 			slog.Warn("failed to record app consent", "error", err)
 			// Non-fatal: approve anyway so the user is not blocked.
 		}
-		if err := h.approveNostrConnect(r.Context(), key, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
+		if err := h.approveNostrConnect(r, key, session, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
 			h.setPermissionFailed(w, key.Pubkey, clientPubkey, err)
 			return
 		}

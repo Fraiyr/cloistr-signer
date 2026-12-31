@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import apiClient, { ApiRequestError } from '../api/client';
 import type { ConnectedApp, Key } from '../types/api';
-import { accessUntil, appName, clean, day, mayDo, newestFirst, removeFailed } from './connectedApps';
+import { accessUntil, appName, clean, day, mayDo, newestFirst, removeFailed, removeQuestion, rows } from './connectedApps';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -83,6 +83,35 @@ describe('what a row says', () => {
     expect(accessUntil(app({ expires_at: '2026-12-30T00:00:00Z' }), now)).toBe('Ended');
     expect(accessUntil(app({ expires_at: '2027-01-30T12:00:00Z' }), now)).toBe(day('2027-01-30T12:00:00Z'));
     expect(day('0001-01-01T00:00:00Z')).toBeNull();
+  });
+
+  it('puts all connections of one Cloistr page to one key into one row', () => {
+    const from = (host: string, n: number, over: Partial<ConnectedApp> = {}) =>
+      app({ approved_from: host, user_pubkey: `p${n}`, methods: ['sign_event'], created_at: `2026-12-0${n}`, last_used_at: `2026-12-1${9 - n}`, ...over });
+    const got = rows([
+      from('tasks.cloistr.xyz', 1),
+      from('tasks.cloistr.xyz', 3, { methods: ['nip44_decrypt'] }),
+      from('mail.cloistr.xyz', 2),
+      from('tasks.cloistr.xyz', 4, { key: { ...key, id: 'k2' } }),
+    ]);
+    expect(got.map((r) => [appName(r.shown), r.shown.key.id, r.apps.length])).toEqual([
+      ['tasks.cloistr.xyz', 'k2', 1],
+      ['tasks.cloistr.xyz', 'k1', 2],
+      ['mail.cloistr.xyz', 'k1', 1],
+    ]);
+    expect(mayDo(got[1].shown)).toBe('Read private messages, Sign');
+    expect(got[1].shown.last_used_at).toBe('2026-12-18');
+    expect(removeQuestion(got[1])).toMatch(/^Remove tasks\.cloistr\.xyz\?/);
+  });
+
+  it('never puts an app into the row of a Cloistr page it imitates', () => {
+    const real = app({ approved_from: 'mail.cloistr.xyz', user_pubkey: 'a' });
+    const fake = app({ app_name: 'mail.cloistr.xyz', app_url: 'https://mail.cloistr.xyz', user_pubkey: 'b' });
+    expect(rows([real, fake])).toHaveLength(2);
+  });
+
+  it('says that a Cloistr page keeps access until the sign-out', () => {
+    expect(accessUntil(app({ with_sign_in: true, expires_at: '2027-01-30T12:00:00Z' }))).toBe('You sign out');
   });
 
   it('puts the newest connection first', () => {
