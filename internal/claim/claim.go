@@ -160,6 +160,14 @@ func (c *Claimer) Claim(ctx context.Context, eventID string) bool {
 // owner also finishes — a duplicate response. That is the benign direction, and
 // only during a Redis outage.
 func (c *Claimer) Coordinate(ctx context.Context, eventID string, process func()) {
+	c.CoordinateAsync(ctx, eventID, func() <-chan struct{} { process(); return nil })
+}
+
+// CoordinateAsync is Coordinate for a process that goes on in the background:
+// the channel it returns closes when the request is finished (nil: it already
+// is). Until then the lease is kept alive and the request is not marked done,
+// so if this replica dies first another one takes over.
+func (c *Claimer) CoordinateAsync(ctx context.Context, eventID string, process func() <-chan struct{}) {
 	if c == nil || c.rdb == nil {
 		process()
 		return
@@ -186,14 +194,25 @@ func (c *Claimer) tryClaim(ctx context.Context, eventID string) (bool, error) {
 }
 
 // runOwned heartbeats the lease for as long as process runs, then marks done.
-func (c *Claimer) runOwned(eventID string, process func()) {
+func (c *Claimer) runOwned(eventID string, process func() <-chan struct{}) {
 	stop := make(chan struct{})
 	go c.heartbeat(eventID, stop)
-	defer func() {
+	finish := func() {
 		close(stop)
 		c.markDone(eventID)
+	}
+	var finished <-chan struct{}
+	defer func() {
+		if finished == nil { // also when process panicked
+			finish()
+			return
+		}
+		go func() {
+			<-finished
+			finish()
+		}()
 	}()
-	process()
+	finished = process()
 }
 
 // heartbeat renews the lease while we still own it, so a slow-but-alive owner
@@ -230,7 +249,7 @@ func (c *Claimer) markDone(eventID string) {
 
 // watchAndTakeOver polls the claim until the owner finishes, the owner dies (in
 // which case we take over), or the budget runs out.
-func (c *Claimer) watchAndTakeOver(eventID string, process func()) {
+func (c *Claimer) watchAndTakeOver(eventID string, process func() <-chan struct{}) {
 	defer safe.Recover("taking over a request")
 	key := keyPrefix + eventID
 	deadline := time.Now().Add(c.watchBudget)
@@ -265,7 +284,8 @@ func (c *Claimer) watchAndTakeOver(eventID string, process func()) {
 		}
 		// else: still held by a live owner — keep watching.
 	}
-	slog.Warn("claim watch budget exhausted; request may be unanswered", "event_id", eventID)
+	// Usual for a request that waits for a person to approve it.
+	slog.Info("another replica is still working on a request; no longer watching it", "event_id", eventID)
 }
 
 // Close releases the Dragonfly connection. Safe to call on a nil Claimer.

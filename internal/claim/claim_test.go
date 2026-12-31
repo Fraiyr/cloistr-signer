@@ -257,3 +257,23 @@ func TestCoordinate_NilClaimerRunsProcess(t *testing.T) {
 		t.Error("nil claimer must run process (fail-open)")
 	}
 }
+
+// Work that goes on in the background is done when it ends, not when it starts:
+// until then another replica must still be able to take over.
+func TestCoordinateAsync_DoneOnlyWhenFinished(t *testing.T) {
+	c, mr := newTestClaimer(t)
+	finished := make(chan struct{})
+	c.CoordinateAsync(context.Background(), "ev", func() <-chan struct{} { return finished })
+	if v, err := mr.Get(keyPrefix + "ev"); err != nil || v == doneValue {
+		t.Fatalf("claim = %q (%v) while the work goes on, want the owner's lease", v, err)
+	}
+	close(finished)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if v, _ := mr.Get(keyPrefix + "ev"); v == doneValue {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("not marked done after the work ended")
+		}
+	}
+}
