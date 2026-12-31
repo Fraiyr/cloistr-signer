@@ -72,6 +72,10 @@ const (
 	recoveryAuthKind = 27235
 )
 
+// recoveryRefusal is the one answer to everybody who has not proven the account's
+// own key, whatever was wrong: a different one would tell which names exist.
+const recoveryRefusal = "this recovery was refused: the name, the key or the time does not fit; please start again"
+
 type recoveryChallengeRequest struct {
 	Username string `json:"username"`
 	// PowEvent is a JSON-serialised Nostr event that demonstrates proof of work
@@ -292,7 +296,7 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 	record, err := h.storage.ConsumeRecoveryChallenge(r.Context(), req.Challenge)
 	if err != nil {
 		slog.Warn("recovery attempt with unusable challenge", "error", err)
-		h.errorResponse(w, http.StatusUnauthorized, "invalid or expired challenge")
+		h.errorResponseCode(w, http.StatusUnauthorized, "recovery_refused", recoveryRefusal)
 		return
 	}
 
@@ -300,18 +304,7 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		h.noteRefusedRecovery(r.Context(), record.UserID)
 		slog.Warn("recovery proof rejected", "user_id", record.UserID, "error", err)
-		h.errorResponse(w, http.StatusUnauthorized, "invalid proof of key possession")
-		return
-	}
-
-	// Opt-out is checked only AFTER a valid proof. Refusing earlier would tell an
-	// unauthenticated caller which accounts have recovery disabled; by this point
-	// they have already demonstrated they hold the account's identity key, so the
-	// fact is worth nothing to them.
-	if h.recoveryDisabled(r.Context(), record.UserID) {
-		h.noteRefusedRecovery(r.Context(), record.UserID)
-		slog.Info("recovery refused: disabled on this account", "user_id", record.UserID)
-		h.errorResponse(w, http.StatusForbidden, "nsec recovery is disabled for this account")
+		h.errorResponseCode(w, http.StatusUnauthorized, "recovery_refused", recoveryRefusal)
 		return
 	}
 
@@ -344,7 +337,18 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 		slog.Warn("recovery proof did not come from the account's identity key",
 			"user_id", record.UserID, "proved", safePubkeyPrefix(pubkey),
 			"owns_some_key", ownsPubkey(keys, pubkey))
-		h.errorResponse(w, http.StatusUnauthorized, "invalid proof of key possession")
+		h.errorResponseCode(w, http.StatusUnauthorized, "recovery_refused", recoveryRefusal)
+		return
+	}
+
+	// Opt-out is checked only AFTER a valid proof. Refusing earlier would tell an
+	// unauthenticated caller which accounts have recovery disabled; by this point
+	// they have demonstrated that they hold the account's identity key, so the
+	// fact is worth nothing to them.
+	if h.recoveryDisabled(r.Context(), record.UserID) {
+		h.noteRefusedRecovery(r.Context(), record.UserID)
+		slog.Info("recovery refused: disabled on this account", "user_id", record.UserID)
+		h.errorResponse(w, http.StatusForbidden, "nsec recovery is disabled for this account")
 		return
 	}
 
@@ -352,7 +356,7 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 	// this signer, for someone who is signed in already.
 	if threshold, err := h.isThresholdKey(r.Context(), record.UserID, keys, pubkey); err != nil || threshold {
 		slog.Warn("recovery refused: identity is a threshold key, or that is unknown", "user_id", record.UserID, "error", err)
-		h.errorResponse(w, http.StatusUnauthorized, "invalid proof of key possession")
+		h.errorResponseCode(w, http.StatusUnauthorized, "recovery_refused", recoveryRefusal)
 		return
 	}
 
