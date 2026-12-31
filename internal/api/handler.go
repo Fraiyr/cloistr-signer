@@ -4833,7 +4833,11 @@ func (h *Handler) approveNostrConnect(r *http.Request, key *storage.Key, session
 		AppURL:       appURL,
 		AppImage:     appImage,
 		SessionID:    sessionID,
-		ApprovedFrom: h.approvedFrom(r),
+	}
+	// Only a page that connected itself is known by the address of the request. An
+	// app approved in the form is a stranger's: the address is that of the form.
+	if sessionID != "" {
+		perm.ApprovedFrom = h.approvedFrom(r)
 	}
 	if err := h.storage.SetPermission(ctx, perm); err != nil {
 		return err
@@ -4950,6 +4954,11 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		h.errorResponse(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	// Between replicas only: the next one would believe it from a browser too.
+	if req.ByHand && !isForwarded(r.Context()) {
+		req.ByHand = false
+		rawBody, _ = json.Marshal(req)
+	}
 	if req.URI == "" {
 		h.errorResponse(w, http.StatusBadRequest, "uri is required")
 		return
@@ -5043,7 +5052,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 	// sign-in that made it. One approved in the connect form, and forwarded here
 	// by the replica that took it, is an app of the user's choice and stays.
 	session := claims.SessionID
-	if req.ByHand && isForwarded(r.Context()) {
+	if req.ByHand {
 		session = ""
 	}
 
