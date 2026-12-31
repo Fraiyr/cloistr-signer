@@ -3,8 +3,10 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -222,6 +224,51 @@ func TestLogoutEverywhere_AppsNotDisconnectedStaysSignedIn(t *testing.T) {
 	}
 	if rr := f.call(http.MethodGet, "/api/v1/users/me", f.tokA); rr.Code != http.StatusOK {
 		t.Fatalf("own session: %d, want 200", rr.Code)
+	}
+}
+
+type slowGrantDelete struct{ storage.Storage }
+
+func (s slowGrantDelete) DeletePermission(ctx context.Context, key, app string) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(30 * time.Millisecond):
+		return s.Storage.DeletePermission(ctx, key, app)
+	}
+}
+
+// With more apps than one request can remove, the answer says how many are left,
+// and pressing again goes on from there until everything is done.
+func TestLogoutEverywhere_ManyAppsGoOnWhereItStopped(t *testing.T) {
+	old := disconnectAppsFor
+	disconnectAppsFor = 100 * time.Millisecond
+	t.Cleanup(func() { disconnectAppsFor = old })
+	f := newTwoSessions(t)
+	ctx := context.Background()
+	for i := range 8 {
+		if err := f.store.SetPermission(ctx, &storage.Permission{KeyID: sessionLogoutKey, UserPubkey: fmt.Sprintf("app-%d", i), Methods: []string{"*"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.h.storage = slowGrantDelete{f.store}
+	left := 8
+	for try := 1; ; try++ {
+		rr := f.call(http.MethodPost, "/api/v1/users/logout?apps=disconnect", f.tokA)
+		perms, _ := f.store.ListPermissions(ctx, sessionLogoutKey)
+		if rr.Code == http.StatusOK {
+			if len(perms) != 0 || try == 1 {
+				t.Fatalf("done after %d tries with %d grants left", try, len(perms))
+			}
+			return
+		}
+		if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), `"apps_left"`) || !strings.Contains(rr.Body.String(), fmt.Sprintf("%d are left", len(perms))) {
+			t.Fatalf("try %d: %d %s, want apps_left and %d", try, rr.Code, rr.Body, len(perms))
+		}
+		if len(perms) >= left || try > 8 {
+			t.Fatalf("try %d made no progress: %d left", try, len(perms))
+		}
+		left = len(perms)
 	}
 }
 

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import apiClient, { ApiRequestError } from '../api/client';
 import type { ConnectedApp, Key } from '../types/api';
-import { accessUntil, appName, clean, day, mayDo, newestFirst, removeFailed, removeQuestion, rows } from './connectedApps';
+import { accessUntil, appName, clean, day, everywhereFailed, mayDo, newestFirst, removeFailed, removeQuestion, rows } from './connectedApps';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -117,5 +117,13 @@ describe('what a row says', () => {
   it('puts the newest connection first', () => {
     const got = newestFirst([app({ created_at: '2026-01-01' }), app({ created_at: '2026-12-01' })]);
     expect(got[0].created_at).toBe('2026-12-01');
+  });
+});
+
+describe('sign out everywhere that did not finish', () => {
+  it('passes on how many apps are left, and otherwise says what may still be open', () => {
+    expect(everywhereFailed(new ApiRequestError('12 are left', 409, 'apps_left'), true)).toBe('12 are left');
+    expect(everywhereFailed(new Error('down'), true)).toContain('some apps may still have access');
+    expect(everywhereFailed(new Error('down'), false)).not.toContain('apps');
   });
 });

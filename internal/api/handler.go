@@ -2648,7 +2648,18 @@ func (h *Handler) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 	// again. And once more at the end, for one that a session still alive then
 	// connected in between.
 	if disconnectApps {
-		if err := h.disconnectAllApps(ctx, claims.UserID); err != nil {
+		appsCtx, cancelApps := context.WithTimeout(ctx, disconnectAppsFor)
+		err := h.disconnectAllApps(appsCtx, claims.UserID)
+		cancelApps()
+		if errors.Is(err, context.DeadlineExceeded) {
+			if left, countErr := h.countApps(ctx, claims.UserID); countErr == nil && left > 0 {
+				slog.Info("sign out everywhere: more apps than fit in one request, nobody signed out", "user_id", claims.UserID, "apps_left", left)
+				h.errorResponseCode(w, http.StatusConflict, "apps_left", fmt.Sprintf(
+					"You have many connected apps, and %d are left. You are still signed in: press Sign Out Everywhere again to go on.", left))
+				return
+			}
+		}
+		if err != nil {
 			slog.Error("sign out everywhere: apps not disconnected, nobody signed out", "user_id", claims.UserID, "error", err)
 			h.errorResponse(w, http.StatusInternalServerError, "not every app could be disconnected, so you are still signed in; please try again")
 			return
@@ -2671,6 +2682,27 @@ func (h *Handler) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("signed out everywhere", "user_id", claims.UserID, "apps_disconnected", disconnectApps)
 	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "logged out successfully"})
+}
+
+// disconnectAppsFor bounds the removal of the apps in one sign-out everywhere, so
+// that there is time left for the sign-out itself. A variable for the tests.
+var disconnectAppsFor = 6 * time.Second
+
+// countApps counts the grants on userID's keys.
+func (h *Handler) countApps(ctx context.Context, userID string) (int, error) {
+	keys, err := h.storage.ListKeys(ctx, userID)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, k := range keys {
+		perms, err := h.storage.ListPermissions(ctx, k.Pubkey)
+		if err != nil {
+			return 0, err
+		}
+		n += len(perms)
+	}
+	return n, nil
 }
 
 // disconnectAllApps removes every app's access to all of userID's keys.

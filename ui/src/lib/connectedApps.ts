@@ -100,7 +100,9 @@ export const APPS_AFTER_UPDATE =
   'When we update Cloistr, a key made at sign-up is locked again, and apps cannot use it until you sign in ' +
   'with your password. To keep your apps working, choose "Until I sign out" when you sign in.';
 
-export function everywhereFailed(disconnectApps: boolean): string {
+export function everywhereFailed(error: unknown, disconnectApps: boolean): string {
+  // The server got as far as it could and says how many apps are left.
+  if (error instanceof ApiRequestError && error.code === 'apps_left') return error.message;
   return disconnectApps
     ? 'Not everything worked: you may still be signed in elsewhere, and some apps may still have access. Please try again.'
     : 'Signing out everywhere did not work, so you may still be signed in elsewhere. Please try again.';

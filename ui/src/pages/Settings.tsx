@@ -100,7 +100,7 @@ export function SettingsPage() {
               className="btn btn-danger"
               onClick={() => {
                 setFailure('');
-                logoutEverywhere(disconnectApps).catch(() => setFailure(everywhereFailed(disconnectApps)));
+                logoutEverywhere(disconnectApps).catch((err) => setFailure(everywhereFailed(err, disconnectApps)));
               }}
               data-testid="logout-everywhere"
             >

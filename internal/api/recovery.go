@@ -496,6 +496,9 @@ func (h *Handler) deleteAppAccess(ctx context.Context, userID string, keys []*st
 		perms, err := h.storage.ListPermissions(ctx, pk)
 		errs = append(errs, err)
 		for _, p := range perms {
+			if ctx.Err() != nil { // the rest would fail the same way, one by one
+				return errors.Join(append(errs, ctx.Err())...)
+			}
 			errs = append(errs, h.storage.DeletePermission(ctx, pk, p.UserPubkey))
 		}
 	}
