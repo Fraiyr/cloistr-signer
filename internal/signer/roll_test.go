@@ -21,8 +21,8 @@ import (
 )
 
 // A rolling update: a new replica starts, restores its keys slowly, and the old
-// one stops the moment the new one reports ready. A client that keeps asking
-// gets every request answered, each exactly once.
+// one stops some time after the new one reports ready. A client that keeps
+// asking gets every request answered, each exactly once.
 func TestRoll_NoRequestUnanswered(t *testing.T) {
 	r := testrelay.New(t)
 	r.SubDelay = 300 * time.Millisecond // a subscription takes time to open
@@ -126,6 +126,10 @@ func TestRoll_NoRequestUnanswered(t *testing.T) {
 	next := start(700 * time.Millisecond)
 	t.Cleanup(next.Stop)
 	waitReady(next)
+	// The drain in main (15 s, after a 5 s preStop). The relay may have handed a
+	// request to the old replica alone, just before the new one's subscription
+	// opened; it is still on its way when the new one reports ready.
+	time.Sleep(3 * time.Second)
 	old.Stop()
 	time.Sleep(700 * time.Millisecond)
 	close(stop)

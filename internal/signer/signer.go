@@ -120,6 +120,11 @@ type Signer struct {
 	ready           atomic.Bool // latched: once ready, later sign-ins never undo it
 	pendingSubsMu   sync.Mutex
 	pendingSubs     map[string]struct{}
+
+	// Shutdown, see Stop: stopping refuses new requests, inFlight counts those
+	// taken and not finished.
+	stopping atomic.Bool
+	inFlight atomic.Int64
 }
 
 // frostEncryptorAdapter wraps crypto.Encryptor to implement frost.Encryptor
@@ -448,14 +453,27 @@ func (s *Signer) RefreshSubscription() {
 }
 
 // Stop stops the signer
+//
+// Requests already taken are finished first, for at most stopFinishTimeout: their
+// claim keeps every other replica from answering them. New ones are not taken.
 func (s *Signer) Stop() {
-	// Cancel all per-key subscriptions
+	s.stopping.Store(true)
+
+	// Cancel all per-key subscriptions; the connections stay up for the answers
 	s.subLock.Lock()
 	for pubkey, cancel := range s.subCancels {
 		cancel()
 		delete(s.subCancels, pubkey)
 	}
 	s.subLock.Unlock()
+
+	unfinished := func() int64 { return max(s.inFlight.Load(), s.claimer.Unfinished()) }
+	for end := time.Now().Add(stopFinishTimeout); unfinished() > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			slog.Warn("stopping with requests unfinished", "count", unfinished())
+			break
+		}
+	}
 
 	// Cancel main context (also cancels any remaining child contexts)
 	if s.cancel != nil {
@@ -755,16 +773,25 @@ func (s *Signer) handleEventWithRelay(event *nostr.Event, sourceRelay string) {
 	// Coordinate never blocks when we lose: relay events are dispatched
 	// synchronously on the subscription read loop, so blocking here would stall
 	// every subsequent event on this relay.
-	s.claimer.Coordinate(context.Background(), event.ID, func() {
-		s.decryptAndDispatch(event, targetPubkey, privateKey, sourceRelay)
+	//
+	// Counted before looking at stopping, so Stop either sees this request or
+	// this request sees Stop, and leaves the claim to another replica.
+	s.inFlight.Add(1)
+	defer s.inFlight.Add(-1)
+	if s.stopping.Load() {
+		return
+	}
+	s.claimer.CoordinateAsync(context.Background(), event.ID, func() <-chan struct{} {
+		return s.decryptAndDispatch(event, targetPubkey, privateKey, sourceRelay)
 	})
 }
 
 // decryptAndDispatch decrypts a claimed NIP-46 request and handles it. It is
 // invoked by the claim coordinator either inline on the owning replica or, on
 // takeover, from that replica's watcher goroutine — so it must not depend on
-// the caller's goroutine or on request-scoped state.
-func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey, sourceRelay string) {
+// the caller's goroutine or on request-scoped state. The channel it returns
+// closes when the request is finished; nil means there is nothing left to do.
+func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey, sourceRelay string) <-chan struct{} {
 	defer safe.Recover("decrypting a NIP-46 request")
 	clientPubkey := event.PubKey
 	requestStart := time.Now()
@@ -808,7 +835,7 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 		sharedSecret, err := nip04.ComputeSharedSecret(clientPubkey, privateKey)
 		if err != nil {
 			slog.Error("failed to compute shared secret", "error", err)
-			return
+			return nil
 		}
 		decrypted, nip04Err = safe.DecryptNIP04(event.Content, sharedSecret)
 		if nip04Err != nil {
@@ -816,7 +843,7 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 				"nip44_error", nip44Err,
 				"nip04_error", nip04Err,
 			)
-			return
+			return nil
 		}
 		slog.Info("decrypted with NIP-04")
 	}
@@ -824,7 +851,7 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 	var request NIP46Request
 	if err := json.Unmarshal([]byte(decrypted), &request); err != nil {
 		slog.Error("failed to parse request", "error", err, "event_id", event.ID)
-		return
+		return nil
 	}
 
 	decryptDuration := time.Since(requestStart)
@@ -841,12 +868,19 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 	if perm == nil && s.evictIfKeyDeleted(ctx, targetPubkey) {
 		// The account was deleted (on this or another replica): its grants
 		// are gone and so is the key. Nothing to answer.
-		return
+		return nil
 	}
 
 	// Handle request in a goroutine to avoid blocking the event loop
 	// This is especially important for authorization callbacks which may take time
-	go s.processRequest(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, &request, perm, err, useNIP44, requestStart)
+	finished := make(chan struct{})
+	s.inFlight.Add(1)
+	go func() {
+		defer s.inFlight.Add(-1)
+		defer close(finished)
+		s.processRequest(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, &request, perm, err, useNIP44, requestStart)
+	}()
+	return finished
 }
 
 // processRequest handles a NIP-46 request, potentially waiting for authorization
@@ -2360,7 +2394,7 @@ func (s *Signer) serverHeldKey(material string) (string, error) {
 // resolveSigningKey returns the private key for pubkey, loading it from storage
 // if this process has not got it in memory.
 //
-// WHY THIS EXISTS
+// # WHY THIS EXISTS
 //
 // s.keys is a PER-PROCESS map. It is populated at startup, and by RegisterKey
 // at login — which is documented "runtime, not persisted". cloistr-signer runs
@@ -2500,6 +2534,10 @@ func (s *Signer) SendNostrConnectResponse(ctx context.Context, signerPubkey, cli
 }
 
 const defaultReadyDeadline = 180 * time.Second
+
+// stopFinishTimeout has to fit in what the pod's termination grace leaves after
+// the drain and the HTTP shutdown (see main).
+const stopFinishTimeout = 4 * time.Second
 
 // MarkStartupLoadDone says every key restore of this start has finished. Start
 // cannot say so itself: user-held keys are restored afterwards, by the API
