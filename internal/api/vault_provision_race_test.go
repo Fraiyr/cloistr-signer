@@ -473,6 +473,14 @@ func TestRetainedSweep_LeavesLiveAccountObjects(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// A young note may belong to a deletion that is still running, on any pod.
+	h.sweepRetainedDeletions(ctx)
+	if got := retainedObjects(t, h); len(got) != 3 {
+		t.Fatalf("young notes dropped, left %v", got)
+	}
+	old := retainedNoteYoung
+	retainedNoteYoung = 0
+	t.Cleanup(func() { retainedNoteYoung = old })
 	h.sweepRetainedDeletions(ctx)
 	if !fv.has("transit/"+vault.UserTransitKeyName(testUserIDSess)) || !fv.has("userpass/"+testUserIDSess) || !fv.has("policy/"+vault.UserPolicyName(testUserIDSess)) {
 		t.Fatalf("sweep deleted a live account's Vault objects: left %v", fv.left())
