@@ -298,3 +298,24 @@ func TestRestoreKeysOnStartup_ReadyOnlyAfterRestore(t *testing.T) {
 		t.Error("not ready after the restore finished")
 	}
 }
+
+// A renewal that reports no lease moves an earlier recorded end out of the way.
+func TestRefreshUserVaultTokens_RenewalWithoutLease(t *testing.T) {
+	srv := fakeVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"auth":{"lease_duration":0}}`))
+	})
+	h, store := testHandler(t)
+	h.vaultClient = mustVaultClient(t, srv.URL)
+	createUserWithSession(t, store, "u", "tok", time.Now().Add(time.Hour), nil)
+	if err := store.SetUserSessionVaultLeaseEnd(t.Context(), "u-sess", "tok", time.Now().Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	h.refreshUserVaultTokens(t.Context())
+	sess, err := store.GetUserSession(t.Context(), "u-sess")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.VaultTokenLeaseEnd == nil || time.Until(*sess.VaultTokenLeaseEnd) < 71*time.Hour {
+		t.Errorf("lease end = %v, want about 72h from now", sess.VaultTokenLeaseEnd)
+	}
+}

@@ -2572,10 +2572,8 @@ func (h *Handler) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 	// caller has no signer session (e.g. logged in via nostrconnect, not password).
 	// Returning 401 here would leave the .cloistr.xyz cookie set and make "sign out"
 	// appear not to work. Server-side cleanup runs only when a session exists.
-	http.SetCookie(w, h.clearAuthCookie())
-	http.SetCookie(w, clearSplitHalfCookie())
-
 	claims, err := h.validateAuthHeader(r)
+	h.clearBrowserCookies(w, r, claims)
 	if err != nil {
 		h.jsonResponse(w, http.StatusOK, map[string]string{"message": "logged out"})
 		return
@@ -2623,11 +2621,10 @@ func (h *Handler) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 		h.errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	http.SetCookie(w, h.clearAuthCookie())
-	http.SetCookie(w, clearSplitHalfCookie())
+	claims, err := h.validateAuthHeader(r)
+	h.clearBrowserCookies(w, r, claims)
 
 	done := func() { h.jsonResponse(w, http.StatusOK, map[string]string{"message": "signed out of this session"}) }
-	claims, err := h.validateAuthHeader(r)
 	if err != nil || claims.SessionID == "" {
 		done()
 		return
@@ -2773,7 +2770,7 @@ func (h *Handler) handleUserMe(w http.ResponseWriter, r *http.Request) {
 	// Every Cloistr app calls this with the shared cookie, so it is where an
 	// "until I sign out" session is renewed (and its cookie re-issued).
 	if tok, exp, ok := h.slideSession(r.Context(), claims, false); ok {
-		http.SetCookie(w, h.newAuthCookie(tok, exp))
+		h.renewAuthCookie(w, r, claims, tok, exp)
 	}
 
 	user, err := h.storage.GetUser(r.Context(), claims.UserID)
@@ -3269,8 +3266,7 @@ func (h *Handler) handleUserSessions(w http.ResponseWriter, r *http.Request) {
 		// clear its cookies the way sign-out does.
 		h.revokeUserSeals(r.Context(), claims.UserID, "all sessions revoked")
 		h.endSessions(r.Context(), claims.UserID, "")
-		http.SetCookie(w, h.clearAuthCookie())
-		http.SetCookie(w, clearSplitHalfCookie())
+		h.clearBrowserCookies(w, r, claims)
 		h.jsonResponse(w, http.StatusOK, map[string]string{"message": "all sessions revoked"})
 
 	default:
@@ -3909,9 +3905,13 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 					continue
 				}
 				atomic.AddInt32(&renewed, 1)
+				// No lease in the answer: the longest possible one, so that an
+				// earlier recorded end does not outlive this renewal.
+				left := maxUserTokenLease
 				if lease > 0 {
-					h.recordVaultLeaseEnd(ctx, sess.VaultToken, sessions, time.Now().Add(time.Duration(lease)*time.Second))
+					left = time.Duration(lease) * time.Second
 				}
+				h.recordVaultLeaseEnd(ctx, sess.VaultToken, sessions, time.Now().Add(left))
 				slog.Debug("user vault token renewed", "user_id", user.ID, "session_id", sess.ID, "lease_seconds", lease)
 			}
 		}()
