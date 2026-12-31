@@ -799,7 +799,7 @@ type Storage interface {
 	// Security events of an account, for its owner (see SecurityEvent). They go
 	// with the account, and after SecurityEventsKept.
 	RecordSecurityEvent(ctx context.Context, userID, typ string, ok bool) error
-	ListSecurityEvents(ctx context.Context, userID string, limit int) ([]SecurityEvent, error)
+	ListSecurityEvents(ctx context.Context, userID string) ([]SecurityEvent, error)
 	DeleteSecurityEventsBefore(ctx context.Context, t time.Time) (int64, error)
 
 	// Lightning key management (LNURL-auth LUD-04)

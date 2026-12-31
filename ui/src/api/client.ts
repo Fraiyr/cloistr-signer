@@ -143,6 +143,11 @@ class ApiClient {
     return this.fetch('/users/security-events');
   }
 
+  /** When each sign-in that is live now was made. */
+  async listSessions(): Promise<{ created_at: string }[]> {
+    return (await this.fetch<{ created_at: string }[] | null>('/users/sessions')) ?? [];
+  }
+
   async getMe(): Promise<User> {
     return this.fetch('/users/me');
   }

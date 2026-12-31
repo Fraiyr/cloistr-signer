@@ -37,31 +37,35 @@ func TestSecurityEvents(t *testing.T) {
 			note("se1", SecurityRecovery, false)
 			note("se2", SecurityMFAOn, true)
 			note("se1", SecurityPasswordChanged, true)
-			list := func(user string, limit int) []SecurityEvent {
+			list := func(user string) []SecurityEvent {
 				t.Helper()
-				got, err := s.ListSecurityEvents(ctx, user, limit)
+				got, err := s.ListSecurityEvents(ctx, user)
 				if err != nil {
 					t.Fatal(err)
 				}
 				return got
 			}
-			got := list("se1", 10)
-			if len(got) != 2 || got[0].Type != SecurityPasswordChanged || !got[0].OK || got[1].Type != SecurityRecovery || got[1].OK {
+			first := list("se1")
+			if got := first; len(got) != 2 || got[0].Type != SecurityPasswordChanged || !got[0].OK || got[1].Type != SecurityRecovery || got[1].OK {
 				t.Fatalf("events = %+v", got)
 			}
-			if d := got[0].At.Sub(start); d < -time.Second || d > time.Minute {
-				t.Errorf("recorded at %v, now is %v", got[0].At, start)
+			if d := first[0].At.Sub(start); d < -time.Second || d > time.Minute {
+				t.Errorf("recorded at %v, now is %v", first[0].At, start)
 			}
-			// However often one thing is done, it cannot push another out of sight.
-			for range 5 {
-				note("se1", SecurityRecoveryOff, true)
-				note("se1", SecurityRecoveryOn, true)
+			// However often other things happen, a rare one stays in sight.
+			for range 100 {
+				for _, typ := range []string{SecurityRecoveryOff, SecurityLocked} {
+					if err := s.RecordSecurityEvent(ctx, "se1", typ, true); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
-			if got := list("se1", 4); len(got) != 4 || got[0].Type != SecurityRecoveryOn || got[0].Count != 5 || got[2].Type != SecurityPasswordChanged || got[2].Count != 1 {
-				t.Errorf("after many of one kind: %+v", got)
+			got, more := list("se1"), 0
+			for _, e := range got {
+				more += e.More
 			}
-			if len(list("se1", 1)) != 1 {
-				t.Error("the limit does not hold")
+			if len(got) != 22 || got[21].Type != SecurityRecovery || got[20].Type != SecurityPasswordChanged || more != 180 || got[19].More != 90 || got[20].More != 0 {
+				t.Errorf("after 200 others: %d listed, %d more; the oldest: %+v", len(got), more, got[max(0, len(got)-3):])
 			}
 			if n, err := s.DeleteSecurityEventsBefore(ctx, start.Add(-time.Hour)); err != nil || n != 0 {
 				t.Errorf("swept %d young events, %v", n, err)
@@ -69,10 +73,10 @@ func TestSecurityEvents(t *testing.T) {
 			if err := s.DeleteUser(ctx, "se1"); err != nil {
 				t.Fatal(err)
 			}
-			if len(list("se1", 10)) != 0 {
+			if len(list("se1")) != 0 {
 				t.Error("events outlive the account")
 			}
-			if n, err := s.DeleteSecurityEventsBefore(ctx, time.Now().Add(time.Hour)); err != nil || n != 1 || len(list("se2", 10)) != 0 {
+			if n, err := s.DeleteSecurityEventsBefore(ctx, time.Now().Add(time.Hour)); err != nil || n != 1 || len(list("se2")) != 0 {
 				t.Errorf("swept %d, %v; want the last one", n, err)
 			}
 			if err := s.RecordSecurityEvent(ctx, "nobody", SecurityLocked, true); err == nil {

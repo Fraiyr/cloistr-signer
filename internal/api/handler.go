@@ -877,6 +877,7 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		h.errorResponse(w, http.StatusInternalServerError, "failed to create key")
 		return
 	}
+	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityKeyAdded, true)
 
 	// Register key with signer for immediate use
 	h.signer.RegisterKey(pubkey, privateKey)
@@ -994,6 +995,7 @@ func (h *Handler) handleCreateProxyKey(w http.ResponseWriter, r *http.Request, r
 		h.errorResponse(w, http.StatusInternalServerError, "failed to create key")
 		return
 	}
+	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityKeyAdded, true)
 
 	// Register the proxy key with signer for NIP-46 handling
 	h.signer.RegisterProxyKey(localPubkey, localPrivateKey, req.BunkerURI)
@@ -3512,6 +3514,7 @@ func (h *Handler) handleUserSessions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.revokeUserSeals(ctx, claims.UserID, "all sessions revoked")
+		h.noteSecurityEvent(ctx, claims.UserID, storage.SecurityEverywhere, true)
 		keysErr := h.unloadUserKeysEverywhere(ctx, claims.UserID)
 		h.clearBrowserCookies(w, r, claims, started)
 		if keysErr != nil {
@@ -5713,6 +5716,7 @@ func (h *Handler) handleCreateFrostKey(w http.ResponseWriter, r *http.Request) {
 		h.errorResponse(w, http.StatusInternalServerError, "failed to store FROST key")
 		return
 	}
+	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityKeyAdded, true)
 
 	// Store all shares
 	for _, share := range result.Shares {
@@ -6216,6 +6220,7 @@ func (h *Handler) handleImportFrostShare(w http.ResponseWriter, r *http.Request)
 			h.errorResponse(w, http.StatusInternalServerError, "failed to create FROST key")
 			return
 		}
+		h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityKeyAdded, true)
 		slog.Info("created FROST key from import", "key_id", frostKeyID, "pubkey", shorten.ID(pubkey))
 	}
 

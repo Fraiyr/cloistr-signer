@@ -169,6 +169,7 @@ func (h *Handler) handleFrostUserDKGFinalize(w http.ResponseWriter, r *http.Requ
 		h.errorResponse(w, http.StatusInternalServerError, "failed to create key")
 		return
 	}
+	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityKeyAdded, true)
 
 	shareRow := &storage.FrostUserShare{
 		ID:                       shareID,
@@ -213,9 +214,9 @@ func (h *Handler) handleFrostUserDKGFinalize(w http.ResponseWriter, r *http.Requ
 // docs/frost-2-of-n-design.md §6.4 for the full flow.
 type FrostUserDKGRecoveryResponse struct {
 	KeyID                    string `json:"key_id"`
-	Pubkey                   string `json:"pubkey"`                       // x-only Nostr pubkey
-	SignerShareForUserHex    string `json:"signer_share_for_user_hex"`    // plaintext g(UserIndex); decrypted server-side from the Vault-encrypted at-rest value
-	UserVerificationShareHex string `json:"user_verification_share_hex"`  // final_share·G that the user reported at DKG time
+	Pubkey                   string `json:"pubkey"`                      // x-only Nostr pubkey
+	SignerShareForUserHex    string `json:"signer_share_for_user_hex"`   // plaintext g(UserIndex); decrypted server-side from the Vault-encrypted at-rest value
+	UserVerificationShareHex string `json:"user_verification_share_hex"` // final_share·G that the user reported at DKG time
 }
 
 // handleFrostUserDKGRecovery returns the recovery materials for a FROST

@@ -13,6 +13,7 @@ const WORDS: Record<string, string> = {
   wallet_added: 'Lightning wallet added',
   wallet_removed: 'Lightning wallet removed',
   key_exported: 'Private key exported',
+  key_added: 'Key added',
   key_removed: 'Key removed',
   app_connected: 'App connected',
   app_removed: 'App removed',

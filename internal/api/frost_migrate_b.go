@@ -346,6 +346,7 @@ func (h *Handler) handleFrostMigrateBFinalize(w http.ResponseWriter, r *http.Req
 		h.errorResponse(w, http.StatusInternalServerError, "failed to persist key")
 		return
 	}
+	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityKeyAdded, true)
 
 	shareRow := &storage.FrostUserShare{
 		ID:                       shareID,
