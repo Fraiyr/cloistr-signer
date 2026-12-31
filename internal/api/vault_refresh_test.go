@@ -277,8 +277,9 @@ func TestRefreshUserVaultTokens_MarksEverySessionWithTheToken(t *testing.T) {
 // is what left nobody listening during a rolling update.
 func TestRestoreKeysOnStartup_ReadyOnlyAfterRestore(t *testing.T) {
 	inVault, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
 	srv := fakeVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
-		close(inVault)
+		once.Do(func() { close(inVault) })
 		<-release
 		w.Write([]byte(`{"auth":{"lease_duration":3600}}`))
 	})
@@ -317,5 +318,81 @@ func TestRefreshUserVaultTokens_RenewalWithoutLease(t *testing.T) {
 	}
 	if sess.VaultTokenLeaseEnd == nil || time.Until(*sess.VaultTokenLeaseEnd) < 71*time.Hour {
 		t.Errorf("lease end = %v, want about 72h from now", sess.VaultTokenLeaseEnd)
+	}
+}
+
+// One account with a great many sessions does not hold up a start: the signer
+// is ready after a few Vault calls, and the rest are renewed afterwards.
+func TestRestoreKeysOnStartup_ManySessions(t *testing.T) {
+	const sessions = 200
+	var calls atomic.Int32
+	gate := make(chan struct{})
+	srv := fakeVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) > maxRestoreTokens {
+			<-gate // everything past the restore waits until the signer is ready
+		}
+		w.Write([]byte(`{"auth":{"lease_duration":3600}}`))
+	})
+	h, store := testHandler(t)
+	h.vaultClient = mustVaultClient(t, srv.URL)
+	if err := store.CreateUser(t.Context(), &storage.User{ID: "u", Username: "u", Role: "user"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range sessions {
+		id := strconv.Itoa(i)
+		if err := store.CreateUserSession(t.Context(), &storage.UserSession{ID: id, UserID: "u", Token: "j" + id, VaultToken: "tok" + id,
+			ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan struct{})
+	go func() { h.RestoreKeysOnStartup(t.Context()); close(done) }()
+	ready := false
+	for end := time.Now().Add(3 * time.Second); !ready && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		ready = h.signer.IsReady()
+	}
+	if !ready {
+		t.Error("not ready while the other tokens are still being renewed")
+	}
+	close(gate)
+	<-done
+	if n := calls.Load(); n < sessions {
+		t.Errorf("%d renewals, want all %d sessions renewed after the restore", n, sessions)
+	}
+}
+
+// A restore passes over refused tokens to the newest live one, but not forever.
+func TestLiveVaultToken(t *testing.T) {
+	srv := fakeVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("X-Vault-Token"), "dead") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Write([]byte(`{"auth":{"lease_duration":3600}}`))
+	})
+	h, _ := testHandler(t)
+	h.vaultClient = mustVaultClient(t, srv.URL)
+	now := time.Now()
+	list := func(tokens ...string) (out []*storage.UserSession) {
+		for _, tok := range tokens {
+			out = append(out, &storage.UserSession{VaultToken: tok})
+		}
+		return out
+	}
+	marked := list("dead0", "live")
+	marked[0].VaultTokenDeadAt = &now
+	for name, c := range map[string]struct {
+		sessions []*storage.UserSession
+		want     string
+	}{
+		"newest is live":    {list("live", "live2"), "live"},
+		"older one is live": {list("", "dead1", "dead1", "dead2", "live"), "live"},
+		"marked dead":       {marked, "live"},
+		"too many refused":  {list("dead1", "dead2", "dead3", "dead4", "dead5", "live"), ""},
+		"none":              {nil, ""},
+	} {
+		if got := h.liveVaultToken(t.Context(), c.sessions); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
 	}
 }

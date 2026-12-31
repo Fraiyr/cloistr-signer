@@ -3807,7 +3807,7 @@ const userTokenRenewInterval = 6 * time.Hour
 // failed and the client retried forever.
 //
 // Intended to run in a goroutine; returns when ctx is cancelled. The first pass
-// is deferred by one interval because RestoreVaultKeysOnStartup already runs
+// is deferred by one interval because RestoreKeysOnStartup already runs
 // one at boot.
 func (h *Handler) StartUserTokenRenewal(ctx context.Context) {
 	if h.vaultClient == nil {
@@ -3991,6 +3991,8 @@ func (h *Handler) vaultRefreshConcurrency() int {
 
 // RestoreKeysOnStartup runs both startup restores, Vault sessions and "stay
 // signed in" seals, and then lets the signer report ready (Signer.IsReady).
+// Renewing every session's token comes after that: one account can hold
+// thousands, which took 15 minutes in production, and no key waits for it.
 func (h *Handler) RestoreKeysOnStartup(ctx context.Context) {
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -3998,6 +4000,33 @@ func (h *Handler) RestoreKeysOnStartup(ctx context.Context) {
 	go func() { defer wg.Done(); h.reconcileSeals(ctx) }()
 	wg.Wait()
 	h.signer.MarkStartupLoadDone()
+	h.refreshUserVaultTokens(ctx)
+}
+
+// maxRestoreTokens is how many of a user's tokens a restore tries.
+const maxRestoreTokens = 5
+
+// liveVaultToken returns the token of the newest of sessions (newest first)
+// that Vault still renews, or "" if there is none among the first few. Renewing
+// also keeps a token that is close to its end alive for the restore.
+func (h *Handler) liveVaultToken(ctx context.Context, sessions []*storage.UserSession) string {
+	tried := make(map[string]bool)
+	for _, sess := range sessions {
+		token := sess.VaultToken
+		if token == "" || tried[token] || sess.VaultTokenDeadAt != nil {
+			continue
+		}
+		if len(tried) == maxRestoreTokens {
+			slog.Warn("startup vault restore: no live token among the newest", "user_id", sess.UserID, "tried", len(tried))
+			return ""
+		}
+		tried[token] = true
+		_, err := h.vaultClient.RenewToken(ctx, token)
+		if err == nil || !isVaultForbidden(err) {
+			return token // not refused: it may still open the keys
+		}
+	}
+	return ""
 }
 
 // RestoreVaultKeysOnStartup walks every user, picks their most recent active
@@ -4009,12 +4038,6 @@ func (h *Handler) RestoreVaultKeysOnStartup(ctx context.Context) {
 	if h.vaultClient == nil {
 		return
 	}
-
-	// Renew before restoring. After a long pod downtime a session's token can
-	// be alive but close to its TTL; renewing first turns a restore that would
-	// have 403'd into one that succeeds. This also performs the one-time
-	// migration of each userpass role to periodic tokens.
-	h.refreshUserVaultTokens(ctx)
 
 	users, err := h.storage.ListUsers(ctx)
 	if err != nil {
@@ -4039,16 +4062,8 @@ func (h *Handler) RestoreVaultKeysOnStartup(ctx context.Context) {
 				return
 			}
 
-			// Sessions come back ordered by created_at DESC and filtered to
-			// non-expired. Pick the newest one that has a Vault token and
-			// whose token hasn't already been marked unrenewable.
-			var vaultToken string
-			for _, sess := range sessions {
-				if sess.VaultToken != "" && sess.VaultTokenDeadAt == nil {
-					vaultToken = sess.VaultToken
-					break
-				}
-			}
+			// Newest first, expired ones left out.
+			vaultToken := h.liveVaultToken(ctx, sessions)
 			if vaultToken == "" {
 				return
 			}
