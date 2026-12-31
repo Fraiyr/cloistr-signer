@@ -1231,6 +1231,11 @@ func (s *Signer) handleRequest(ctx context.Context, targetPubkey, privateKey, cl
 	// Check if this is a proxy key - forward certain methods to upstream
 	bunkerURI, isProxy := s.proxyURI(targetPubkey)
 	if isProxy && s.shouldProxyMethod(req.Method) {
+		if req.Method == "sign_event" {
+			if err := refuseForwardedConfirmProof(req.Params); err != nil {
+				return "", err
+			}
+		}
 		return s.handleProxyRequest(ctx, targetPubkey, privateKey, bunkerURI, req, clientPubkey)
 	}
 
@@ -1654,6 +1659,9 @@ func (s *Signer) handleSignEvent(ctx context.Context, targetPubkey, privateKey, 
 	var event nostr.Event
 	if err := json.Unmarshal([]byte(params[0]), &event); err != nil {
 		return "", fmt.Errorf("invalid event: %w", err)
+	}
+	if IsConfirmProof(event.Tags) {
+		return "", errConfirmProof
 	}
 
 	// Check if kind is allowed
@@ -2090,6 +2098,9 @@ func (s *Signer) handleBatchSign(ctx context.Context, targetPubkey, privateKey s
 		var event nostr.Event
 		if err := json.Unmarshal([]byte(param), &event); err != nil {
 			return "", fmt.Errorf("invalid event at index %d: %w", i, err)
+		}
+		if IsConfirmProof(event.Tags) {
+			return "", errConfirmProof
 		}
 
 		// Check if kind is allowed
