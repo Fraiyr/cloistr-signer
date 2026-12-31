@@ -27,8 +27,8 @@ func (s slowStore) GetPermission(ctx context.Context, keyID, user string) (*stor
 	return s.Storage.GetPermission(ctx, keyID, user)
 }
 
-// A request taken before Stop is still answered: no other replica will, because
-// this one holds the claim.
+// Stop returns only when a request taken before it is answered: the process ends
+// right after Stop, and no other replica answers while this one holds the claim.
 func TestStop_FinishesWhatItTook(t *testing.T) {
 	r := testrelay.New(t)
 	sk := nostr.GeneratePrivateKey()
@@ -78,7 +78,11 @@ func TestStop_FinishesWhatItTook(t *testing.T) {
 	<-store.entered
 	stopped := make(chan struct{})
 	go func() { s.Stop(); close(stopped) }()
-	time.Sleep(200 * time.Millisecond) // Stop has begun
+	select {
+	case <-stopped:
+		t.Error("Stop returned with a request unanswered")
+	case <-time.After(300 * time.Millisecond):
+	}
 	close(store.release)
 	select {
 	case <-sub.Events:
