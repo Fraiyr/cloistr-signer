@@ -16,7 +16,7 @@ import (
 // eventTypes lists userID's security events, newest first; a refused one has a "!".
 func eventTypes(t *testing.T, s storage.Storage, userID string) string {
 	t.Helper()
-	events, err := s.ListSecurityEvents(t.Context(), userID, 100)
+	events, err := s.ListSecurityEvents(t.Context(), userID)
 	if err != nil {
 		t.Fatal(err)
 	}

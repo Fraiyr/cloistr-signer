@@ -210,10 +210,9 @@ export interface FrostKey {
 export interface SecurityEvent {
   type: string;
   ok: boolean;
-  /** The last time that day. */
   at: string;
-  /** How often that day. */
-  count: number;
+  /** How many older ones of this kind are not listed. */
+  more?: number;
 }
 
 export interface FrostSession {

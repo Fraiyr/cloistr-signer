@@ -7,6 +7,7 @@ export function SecurityEventsCard() {
     queryKey: ['security-events'],
     queryFn: () => apiClient.listSecurityEvents(),
   });
+  const { data: sessions } = useQuery({ queryKey: ['sessions'], queryFn: () => apiClient.listSessions() });
   const events = data?.events ?? [];
 
   return (
@@ -30,18 +31,26 @@ export function SecurityEventsCard() {
             your password and sign out everywhere. We keep what and when for {data.kept_days} days, not from where and
             not which app.
           </p>
+          {sessions && sessions.length > 0 && (
+            <p style={{ color: 'var(--signer-text-muted)', fontSize: '14px' }}>
+              Sign-ins are not in this list. Right now you are signed in{' '}
+              {sessions.length === 1 ? 'once' : `${sessions.length} times`}, the last since{' '}
+              {new Date(Math.max(...sessions.map((s) => Date.parse(s.created_at)))).toLocaleString()}. If that is more than
+              you know of, sign out everywhere.
+            </p>
+          )}
           {events.length === 0 ? (
             <p>Nothing in the last {data.kept_days} days.</p>
           ) : (
             <ul style={{ listStyle: 'none', padding: 0, margin: 0, maxHeight: '320px', overflowY: 'auto' }}>
               {events.map((e) => (
-                <li key={`${e.at}${e.type}${e.ok}`} style={{ padding: '8px 0', borderTop: '1px solid var(--signer-border)' }}>
+                <li key={`${e.at}${e.type}${e.ok}${e.more}`} style={{ padding: '8px 0', borderTop: '1px solid var(--signer-border)' }}>
                   <div style={!e.ok ? { color: 'var(--signer-danger)', fontWeight: 600 } : undefined}>
                     {eventText(e)}
-                    {e.count > 1 && ` (${e.count} times that day)`}
                   </div>
                   <div style={{ fontSize: '12px', color: 'var(--signer-text-muted)' }}>
                     {new Date(e.at).toLocaleString()}
+                    {!!e.more && `, and ${e.more} more before`}
                   </div>
                 </li>
               ))}

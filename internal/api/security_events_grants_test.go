@@ -8,10 +8,13 @@ import (
 	"testing"
 )
 
-// Every function that stores a grant notes that an app was connected: one that
-// does not is a way to connect an app unseen.
-func TestSecurityEvents_EveryGrantIsNoted(t *testing.T) {
-	grants := regexp.MustCompile(`\.SetPermission(IfSlotFree)?\b`)
+// Every function that stores a grant or a key notes it: one that does not is a way
+// to connect an app, or to add a key, unseen.
+func TestSecurityEvents_EveryGrantAndKeyIsNoted(t *testing.T) {
+	grants, keys := regexp.MustCompile(`\.SetPermission(IfSlotFree)?\b`), regexp.MustCompile(`storage\.Create(Frost)?Key\(`)
+	// No owner yet, or nobody's: the key made with the account, and a key that an
+	// admin makes over a message.
+	noNote := regexp.MustCompile(`^(\(h \*Handler\) createInitialSigningKey|\(h \*Handler\) [a-zA-Z]*CreateKey\(ctx)`)
 	found := 0
 	for _, dir := range []string{"../api", "../web", "../signer", "../admin", "../bunker", "../../cmd/signer"} {
 		files, err := filepath.Glob(dir + "/*.go")
@@ -27,17 +30,23 @@ func TestSecurityEvents_EveryGrantIsNoted(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, fn := range strings.Split(string(src), "\nfunc ")[1:] {
-				if !grants.MatchString(fn) {
-					continue
-				}
-				found++
-				if !strings.Contains(fn, "SecurityAppConnected") {
-					t.Errorf("%s: %s stores a grant and notes nothing", f, strings.SplitN(fn, "\n", 2)[0])
+				name := strings.SplitN(fn, "\n", 2)[0]
+				for _, want := range []struct {
+					stores *regexp.Regexp
+					note   string
+				}{{grants, "SecurityAppConnected"}, {keys, "SecurityKeyAdded"}} {
+					if !want.stores.MatchString(fn) || noNote.MatchString(name) {
+						continue
+					}
+					found++
+					if !strings.Contains(fn, want.note) {
+						t.Errorf("%s: %s does not note %s", f, name, want.note)
+					}
 				}
 			}
 		}
 	}
-	if found < 5 {
-		t.Fatalf("found only %d functions that store a grant: has the call changed?", found)
+	if found < 10 {
+		t.Fatalf("found only %d functions that store a grant or a key: has the call changed?", found)
 	}
 }
