@@ -267,13 +267,17 @@ func TestCoordinateAsync_DoneOnlyWhenFinished(t *testing.T) {
 	if v, err := mr.Get(keyPrefix + "ev"); err != nil || v == doneValue {
 		t.Fatalf("claim = %q (%v) while the work goes on, want the owner's lease", v, err)
 	}
+	if n := c.Unfinished(); n != 1 {
+		t.Fatalf("Unfinished = %d while the work goes on, want 1", n)
+	}
 	close(finished)
-	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if v, _ := mr.Get(keyPrefix + "ev"); v == doneValue {
-			return
-		}
+	for end := time.Now().Add(5 * time.Second); c.Unfinished() > 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(end) {
-			t.Fatal("not marked done after the work ended")
+			t.Fatal("never finished")
 		}
+	}
+	// Finished means marked: this is what a stopping replica relies on.
+	if v, _ := mr.Get(keyPrefix + "ev"); v != doneValue {
+		t.Fatalf("claim = %q once finished, want the done mark", v)
 	}
 }

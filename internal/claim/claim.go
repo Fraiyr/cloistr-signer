@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -78,6 +79,18 @@ type Claimer struct {
 	heartbeatIvl time.Duration
 	watchPoll    time.Duration
 	watchBudget  time.Duration
+
+	unfinished atomic.Int64 // see Unfinished
+}
+
+// Unfinished is how many requests this replica owns and has not marked done
+// yet. A stopping replica waits for zero: without the mark another replica
+// would answer the request again.
+func (c *Claimer) Unfinished() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.unfinished.Load()
 }
 
 // New connects to Dragonfly/Redis at url (redis://[:password@]host:port[/db]).
@@ -195,9 +208,11 @@ func (c *Claimer) tryClaim(ctx context.Context, eventID string) (bool, error) {
 
 // runOwned heartbeats the lease for as long as process runs, then marks done.
 func (c *Claimer) runOwned(eventID string, process func() <-chan struct{}) {
+	c.unfinished.Add(1)
 	stop := make(chan struct{})
 	go c.heartbeat(eventID, stop)
 	finish := func() {
+		defer c.unfinished.Add(-1)
 		close(stop)
 		c.markDone(eventID)
 	}

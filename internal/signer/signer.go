@@ -467,9 +467,10 @@ func (s *Signer) Stop() {
 	}
 	s.subLock.Unlock()
 
-	for end := time.Now().Add(stopFinishTimeout); s.inFlight.Load() > 0; time.Sleep(10 * time.Millisecond) {
+	unfinished := func() int64 { return max(s.inFlight.Load(), s.claimer.Unfinished()) }
+	for end := time.Now().Add(stopFinishTimeout); unfinished() > 0; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(end) {
-			slog.Warn("stopping with requests unfinished", "count", s.inFlight.Load())
+			slog.Warn("stopping with requests unfinished", "count", unfinished())
 			break
 		}
 	}

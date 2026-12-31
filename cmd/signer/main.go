@@ -554,8 +554,8 @@ func main() {
 	apiHandler.StartDraining()
 	time.Sleep(drain)
 
-	// Graceful shutdown with timeout. Budget against the pod's 45s grace:
-	// preStop 5s + drain 10s + this 25s = 40s, leaving 5s before SIGKILL.
+	// Graceful shutdown with timeout. Budget against the pod's 50s grace: preStop
+	// 5s + drain 15s + this 25s + 4s for the signer's own requests = 49s.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer shutdownCancel()
 

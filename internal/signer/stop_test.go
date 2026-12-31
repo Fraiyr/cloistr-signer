@@ -5,9 +5,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip44"
 
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/claim"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	relay "git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
@@ -44,6 +46,13 @@ func TestStop_FinishesWhatItTook(t *testing.T) {
 	}
 	store := slowStore{mem, make(chan struct{}), make(chan struct{})}
 	s := New(&config.Config{Relays: []string{r.URL()}}, store, relay.NewClient([]string{r.URL()}), nil, nil, nil, nil)
+	mr := miniredis.RunT(t)
+	c, err := claim.New("redis://"+mr.Addr(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	s.SetClaimer(c)
 	if err := s.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -85,13 +94,17 @@ func TestStop_FinishesWhatItTook(t *testing.T) {
 	}
 	close(store.release)
 	select {
+	case <-stopped:
+	case <-time.After(stopFinishTimeout + 2*time.Second):
+		t.Fatal("Stop did not return")
+	}
+	// Marked by now, or another replica would answer it a second time.
+	if v, _ := mr.Get("nip46:claim:" + ev.ID); v != "done" {
+		t.Errorf("claim = %q after Stop, want done", v)
+	}
+	select {
 	case <-sub.Events:
 	case <-time.After(5 * time.Second):
 		t.Error("the request was taken and never answered")
-	}
-	select {
-	case <-stopped:
-	case <-time.After(stopFinishTimeout + 2*time.Second):
-		t.Error("Stop did not return")
 	}
 }
