@@ -32,6 +32,27 @@ func (h *Handler) unloadUserKeysEverywhere(ctx context.Context, userID string) {
 	}
 }
 
+// relockIfSignedOut drops userID's keys and seals again if they signed out while
+// this replica was loading or sealing their keys. Call it after that work: a
+// sign-out deletes the sessions before it unloads the keys, so either this sees
+// it, or that unload comes after the load.
+func (h *Handler) relockIfSignedOut(ctx context.Context, userID string) bool {
+	// Not cut short by the caller's limit: the loading may have used it up.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	left, err := h.storage.ListUserSessions(ctx, userID)
+	if err != nil {
+		slog.Warn("key load: cannot check for a sign-out meanwhile", "user_id", userID, "error", err)
+		return false
+	}
+	if len(left) > 0 {
+		return false
+	}
+	h.revokeUserSeals(ctx, userID, "signed out while the keys were loading")
+	h.unloadUserVaultKeys(ctx, userID)
+	return true
+}
+
 // RunSignOutSweep applies recorded sign-outs until ctx ends.
 func (h *Handler) RunSignOutSweep(ctx context.Context) {
 	done := map[string]int64{}

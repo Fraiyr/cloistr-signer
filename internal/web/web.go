@@ -227,6 +227,13 @@ type Handler struct {
 	discovery     DiscoveryClient
 	limiter       ratelimit.Limiter   // shared auth attempt limits (nil = none; lockout still applies)
 	ipHasher      *ratelimit.IPHasher // per-IP attempt limit (nil = off)
+	signOut       func(ctx context.Context, userID, sessionID string) error
+}
+
+// SetSignOut makes /logout end a session the way the API does, with its Vault
+// token and, for the last one, the loaded keys. Pass the API handler's EndSession.
+func (h *Handler) SetSignOut(f func(ctx context.Context, userID, sessionID string) error) {
+	h.signOut = f
 }
 
 // SetAuthLimits gives the legacy web sign-in the same attempt limits as the
@@ -1061,6 +1068,11 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 		// Continue anyway - session tracking is not critical
 	}
 	lt.Step("session_create")
+	if !guard.ConfirmSession(r.Context(), user, sessionID) {
+		lt.Fail("password_changed")
+		h.jsonError(w, http.StatusUnauthorized, "Please sign in again")
+		return
+	}
 
 	// Generate token with session ID
 	token, _, err := auth.GenerateJWTWithSession(h.authConfig, user.ID, user.Username, sessionID)
@@ -1096,7 +1108,15 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 	// Delete the session from the database if it exists
 	if cookie, err := r.Cookie("auth_token"); err == nil {
 		if claims, err := auth.ValidateJWT(h.authConfig, cookie.Value); err == nil && claims.SessionID != "" {
-			h.endSession(r.Context(), claims.SessionID)
+			// Finished even if the browser leaves; the limit stays below the
+			// server's write timeout.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+			defer cancel()
+			if err := h.signOut(ctx, claims.UserID, claims.SessionID); err != nil {
+				// The session lives, so the cookie stays: a second try needs it.
+				http.Error(w, "You are still signed in: signing out did not work. Please try again.", http.StatusInternalServerError)
+				return
+			}
 		}
 	}
 

@@ -1979,14 +1979,33 @@ func (ss *SQLiteStorage) UpdateUser(ctx context.Context, user *User) error {
 
 	_, err := ss.db.ExecContext(ctx, `
 		UPDATE signer_web_accounts SET
-			email = ?, password_hash = ?, mfa_enabled = ?, mfa_secret = ?,
+			email = ?, mfa_enabled = ?, mfa_secret = ?,
 			backup_codes = ?, backup_codes_used = ?, failed_login_attempts = ?,
 			locked_until = ?, last_login_at = ?, last_login_ip = ?
 		WHERE id = ?`,
-		nullStr(user.Email), user.PasswordHash, boolToInt(user.MFAEnabled), nullStr(user.MFASecret),
+		nullStr(user.Email), boolToInt(user.MFAEnabled), nullStr(user.MFASecret),
 		string(backupCodes), user.BackupCodesUsed, user.FailedLoginAttempts,
 		nullTimeStr(user.LockedUntil), nullTimeStr(user.LastLoginAt), nullStr(user.LastLoginIP), user.ID)
 	return err
+}
+
+func (ss *SQLiteStorage) UpdatePassword(ctx context.Context, userID, hash string) error {
+	return ss.updateUserRow(ctx, `UPDATE signer_web_accounts SET password_hash = ? WHERE id = ?`, hash, userID)
+}
+
+func (ss *SQLiteStorage) UpdateLastLogin(ctx context.Context, userID string, at time.Time) error {
+	return ss.updateUserRow(ctx, `UPDATE signer_web_accounts SET last_login_at = ? WHERE id = ?`, formatTime(at), userID)
+}
+
+func (ss *SQLiteStorage) updateUserRow(ctx context.Context, query string, args ...any) error {
+	result, err := ss.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	if rows, err := result.RowsAffected(); err != nil || rows > 0 {
+		return err
+	}
+	return ErrUserNotFound
 }
 
 func (ss *SQLiteStorage) DeleteUser(ctx context.Context, id string) error {

@@ -1714,12 +1714,12 @@ func (ps *PostgresStorage) ListUsers(ctx context.Context) ([]*User, error) {
 func (ps *PostgresStorage) UpdateUser(ctx context.Context, user *User) error {
 	user.UpdatedAt = time.Now()
 	result, err := ps.db.ExecContext(ctx, `
-		UPDATE signer_web_accounts SET username = $1, email = $2, pubkey = $3, role = $4, password_hash = $5, mfa_secret = $6, mfa_enabled = $7,
-			backup_codes = $8, backup_codes_used = $9, failed_login_attempts = $10, locked_until = $11,
-			last_login_at = $12, last_login_ip = $13, updated_at = $14
-		WHERE id = $15`,
+		UPDATE signer_web_accounts SET username = $1, email = $2, pubkey = $3, role = $4, mfa_secret = $5, mfa_enabled = $6,
+			backup_codes = $7, backup_codes_used = $8, failed_login_attempts = $9, locked_until = $10,
+			last_login_at = $11, last_login_ip = $12, updated_at = $13
+		WHERE id = $14`,
 		user.Username, nullString(user.Email), nullString(user.Pubkey), user.Role,
-		user.PasswordHash, nullString(user.MFASecret),
+		nullString(user.MFASecret),
 		user.MFAEnabled, pq.Array(user.BackupCodes), user.BackupCodesUsed, user.FailedLoginAttempts,
 		user.LockedUntil, user.LastLoginAt, nullString(user.LastLoginIP), user.UpdatedAt, user.ID)
 	if err != nil {
@@ -1733,6 +1733,25 @@ func (ps *PostgresStorage) UpdateUser(ctx context.Context, user *User) error {
 		return ErrUserNotFound
 	}
 	return nil
+}
+
+func (ps *PostgresStorage) UpdatePassword(ctx context.Context, userID, hash string) error {
+	return ps.updateUserRow(ctx, `UPDATE signer_web_accounts SET password_hash = $1, updated_at = NOW() WHERE id = $2`, hash, userID)
+}
+
+func (ps *PostgresStorage) UpdateLastLogin(ctx context.Context, userID string, at time.Time) error {
+	return ps.updateUserRow(ctx, `UPDATE signer_web_accounts SET last_login_at = $1 WHERE id = $2`, at, userID)
+}
+
+func (ps *PostgresStorage) updateUserRow(ctx context.Context, query string, args ...any) error {
+	result, err := ps.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	if rows, err := result.RowsAffected(); err != nil || rows > 0 {
+		return err
+	}
+	return ErrUserNotFound
 }
 
 func (ps *PostgresStorage) DeleteUser(ctx context.Context, id string) error {

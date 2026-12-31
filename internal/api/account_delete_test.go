@@ -103,8 +103,7 @@ func deletionFixture(t *testing.T) (*Handler, *failingStore, *fakeAccountVault, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	user.PasswordHash = hash
-	if err := mem.UpdateUser(ctx, user); err != nil {
+	if err := mem.UpdatePassword(ctx, user.ID, hash); err != nil {
 		t.Fatal(err)
 	}
 	unlockKey(h, key)

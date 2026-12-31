@@ -284,6 +284,7 @@ func main() {
 	}
 	// The legacy web sign-in shares the API sign-in's attempt limits.
 	webHandler.SetAuthLimits(recoveryLimiter, authIPHasher)
+	webHandler.SetSignOut(apiHandler.EndSession)
 
 	// Create HTTP server
 	mux := http.NewServeMux()

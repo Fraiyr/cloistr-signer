@@ -233,3 +233,21 @@ func (g *Guard) BeginSettings(r *http.Request, userID string) (*Attempt, Setting
 // Wrong records a wrong value in a settings check: the reservation is kept,
 // and NOTHING is added to the sign-in lockout (see BeginSettings).
 func (a *Attempt) Wrong() { a.failed = true }
+
+// ConfirmSession is the last step of a password sign-in, after its session is
+// stored: is the password that was checked still the account's? If not, or if
+// that cannot be read, the session is deleted again and it returns false.
+//
+// A password change writes the password first and ends the sessions after that.
+// So either it finds this session, or this finds the new password.
+func (g *Guard) ConfirmSession(ctx context.Context, user *storage.User, sessionID string) bool {
+	now, err := g.Store.GetUser(ctx, user.ID)
+	if err == nil && now.PasswordHash == user.PasswordHash {
+		return true
+	}
+	slog.Warn("sign-in dropped: the password changed meanwhile, or could not be read again", "user_id", user.ID, "error", err)
+	if err := g.Store.DeleteUserSession(context.WithoutCancel(ctx), sessionID); err != nil {
+		slog.Error("sign-in dropped, but its session was not deleted", "user_id", user.ID, "session_id", sessionID, "error", err)
+	}
+	return false
+}

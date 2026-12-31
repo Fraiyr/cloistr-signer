@@ -620,7 +620,11 @@ type Storage interface {
 	GetUserByEmail(ctx context.Context, email string) (*User, error)
 	GetUserByPubkey(ctx context.Context, pubkey string) (*User, error)
 	ListUsers(ctx context.Context) ([]*User, error)
+	// UpdateUser writes every field except the password: a caller holding a user
+	// read before a password change must not put the old one back.
 	UpdateUser(ctx context.Context, user *User) error
+	UpdatePassword(ctx context.Context, userID, hash string) error
+	UpdateLastLogin(ctx context.Context, userID string, at time.Time) error
 	DeleteUser(ctx context.Context, id string) error
 	IncrementFailedLogins(ctx context.Context, userID string) error
 	// ConsumeBackupCode removes one hashed backup code if it is still stored
@@ -1694,6 +1698,7 @@ func (m *MemoryStorage) UpdateUser(ctx context.Context, user *User) error {
 
 	user.UpdatedAt = time.Now()
 	stored := cloneUser(user)
+	stored.PasswordHash = existing.PasswordHash
 
 	// Re-point every index at the new stored copy. The by-username/by-email maps
 	// have to be rewritten even when the value is unchanged: they previously kept
@@ -1772,6 +1777,31 @@ func (m *MemoryStorage) IncrementFailedLogins(ctx context.Context, userID string
 
 	user.FailedLoginAttempts++
 	user.UpdatedAt = time.Now()
+	return nil
+}
+
+func (m *MemoryStorage) UpdatePassword(ctx context.Context, userID, hash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	user, exists := m.users[userID]
+	if !exists {
+		return ErrUserNotFound
+	}
+	user.PasswordHash = hash
+	user.UpdatedAt = time.Now()
+	return nil
+}
+
+func (m *MemoryStorage) UpdateLastLogin(ctx context.Context, userID string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	user, exists := m.users[userID]
+	if !exists {
+		return ErrUserNotFound
+	}
+	user.LastLoginAt = &at
 	return nil
 }
 
