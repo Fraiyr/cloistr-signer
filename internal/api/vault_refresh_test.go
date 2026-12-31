@@ -2,6 +2,8 @@ package api
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nbd-wtf/go-nostr"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/vault"
@@ -26,6 +30,10 @@ func fakeVaultServer(t *testing.T, renew func(w http.ResponseWriter, r *http.Req
 		switch {
 		case r.URL.Path == "/v1/auth/token/renew-self":
 			renew(w, r)
+		case strings.Contains(r.URL.Path, "/transit/decrypt/"):
+			var in map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]string{"plaintext": strings.TrimPrefix(in["ciphertext"], "vault:v1:")}})
 		case r.Method == http.MethodGet:
 			w.WriteHeader(http.StatusNotFound)
 		default:
@@ -34,6 +42,18 @@ func fakeVaultServer(t *testing.T, renew func(w http.ResponseWriter, r *http.Req
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// addVaultKey gives userID a key that fakeVaultServer can open.
+func addVaultKey(t *testing.T, store storage.Storage, userID string) (pubkey string) {
+	t.Helper()
+	sk := nostr.GeneratePrivateKey()
+	pubkey, _ = nostr.GetPublicKey(sk)
+	if err := store.CreateKey(t.Context(), &storage.Key{ID: pubkey, Name: pubkey[:8], Pubkey: pubkey, OwnerID: userID,
+		EncryptedNsec: "vault:v1:" + base64.StdEncoding.EncodeToString([]byte(sk)), CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	return pubkey
 }
 
 func mustVaultClient(t *testing.T, addr string) *vault.Client {
@@ -286,6 +306,7 @@ func TestRestoreKeysOnStartup_ReadyOnlyAfterRestore(t *testing.T) {
 	h, store := testHandler(t)
 	h.vaultClient = mustVaultClient(t, srv.URL)
 	createUserWithSession(t, store, "u", "tok", time.Now().Add(time.Hour), nil)
+	pk := addVaultKey(t, store, "u")
 
 	done := make(chan struct{})
 	go func() { h.RestoreKeysOnStartup(t.Context()); close(done) }()
@@ -297,6 +318,9 @@ func TestRestoreKeysOnStartup_ReadyOnlyAfterRestore(t *testing.T) {
 	<-done
 	if !h.signer.IsReady() {
 		t.Error("not ready after the restore finished")
+	}
+	if !h.signer.IsKeyLoaded(pk) {
+		t.Error("the key was not restored")
 	}
 }
 
@@ -345,6 +369,7 @@ func TestRestoreKeysOnStartup_ManySessions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	pk := addVaultKey(t, store, "u")
 	done := make(chan struct{})
 	go func() { h.RestoreKeysOnStartup(t.Context()); close(done) }()
 	ready := false
@@ -353,6 +378,9 @@ func TestRestoreKeysOnStartup_ManySessions(t *testing.T) {
 	}
 	if !ready {
 		t.Error("not ready while the other tokens are still being renewed")
+	}
+	if !h.signer.IsKeyLoaded(pk) {
+		t.Error("ready without the key")
 	}
 	close(gate)
 	<-done
@@ -391,8 +419,85 @@ func TestLiveVaultToken(t *testing.T) {
 		"too many refused":  {list("dead1", "dead2", "dead3", "dead4", "dead5", "live"), ""},
 		"none":              {nil, ""},
 	} {
-		if got := h.liveVaultToken(t.Context(), c.sessions); got != c.want {
-			t.Errorf("%s: %q, want %q", name, got, c.want)
+		if got, err := h.liveVaultToken(t.Context(), c.sessions, maxRestoreTokens); got != c.want || err != nil {
+			t.Errorf("%s: %q, %v, want %q", name, got, err, c.want)
 		}
+	}
+}
+
+// While Vault does not answer, the signer is not ready; it is once Vault does.
+func TestRestoreKeysOnStartup_WaitsForVault(t *testing.T) {
+	prev := restoreRetryEvery
+	restoreRetryEvery = 10 * time.Millisecond
+	t.Cleanup(func() { restoreRetryEvery = prev })
+	for name, status := range map[string]int{"sealed": http.StatusServiceUnavailable, "rate limited": http.StatusTooManyRequests} {
+		t.Run(name, func(t *testing.T) {
+			var up atomic.Bool
+			var refused atomic.Int32
+			srv := fakeVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if !up.Load() {
+					refused.Add(1)
+					w.WriteHeader(status)
+					return
+				}
+				w.Write([]byte(`{"auth":{"lease_duration":3600}}`))
+			})
+			h, store := testHandler(t)
+			h.vaultClient = mustVaultClient(t, srv.URL)
+			createUserWithSession(t, store, "u", "tok", time.Now().Add(time.Hour), nil)
+			pk := addVaultKey(t, store, "u")
+			done := make(chan struct{})
+			go func() { h.RestoreKeysOnStartup(t.Context()); close(done) }()
+			for end := time.Now().Add(10 * time.Second); refused.Load() < 3; time.Sleep(time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatal("Vault was not asked again")
+				}
+			}
+			if h.signer.IsReady() {
+				t.Error("ready although Vault could not be asked")
+			}
+			up.Store(true)
+			<-done
+			if !h.signer.IsReady() || !h.signer.IsKeyLoaded(pk) {
+				t.Errorf("after Vault came back: ready %v, key loaded %v", h.signer.IsReady(), h.signer.IsKeyLoaded(pk))
+			}
+		})
+	}
+}
+
+// More refused tokens in front than a start tries: ready without that key, which
+// comes with the second try after the renewal.
+func TestRestoreKeysOnStartup_SecondTry(t *testing.T) {
+	srv := fakeVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("X-Vault-Token"), "dead") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Write([]byte(`{"auth":{"lease_duration":3600}}`))
+	})
+	h, store := testHandler(t)
+	h.vaultClient = mustVaultClient(t, srv.URL)
+	createUserWithSession(t, store, "u", "live", time.Now().Add(time.Hour), nil)
+	pk := addVaultKey(t, store, "u")
+	for i := range maxRestoreTokens + 2 {
+		id := "dead" + strconv.Itoa(i)
+		if err := store.CreateUserSession(t.Context(), &storage.UserSession{ID: id, UserID: "u", Token: id, VaultToken: id,
+			ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now().Add(time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.RestoreKeysOnStartup(t.Context())
+	if !h.signer.IsKeyLoaded(pk) {
+		t.Error("the key was not restored by the second try")
+	}
+}
+
+// A signer set up for Vault that got no client is not ready by itself.
+func TestRestoreKeysOnStartup_NoVaultClient(t *testing.T) {
+	h, _ := testHandler(t)
+	h.config.Vault.Enabled = true
+	h.RestoreKeysOnStartup(t.Context())
+	if h.signer.IsReady() {
+		t.Error("ready without the Vault it needs")
 	}
 }
