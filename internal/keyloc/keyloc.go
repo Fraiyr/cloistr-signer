@@ -17,6 +17,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -24,6 +26,9 @@ import (
 
 const (
 	keyPrefix     = "signer:keyloc:"
+	podsKey       = "signer:pods"     // sorted set: forward address -> last seen (unix ms)
+	signOutsKey   = "signer:signouts" // sorted set: user ID -> signed out everywhere (unix ms)
+	signOutsKept  = time.Hour
 	recordTTL     = 45 * time.Second
 	refreshEvery  = 15 * time.Second
 	opTimeout     = 2 * time.Second
@@ -149,6 +154,9 @@ func (r *Registry) Run(ctx context.Context, loaded func() []string) {
 	t := time.NewTicker(refreshEvery)
 	defer t.Stop()
 	for {
+		if err := r.announce(ctx); err != nil {
+			slog.Warn("replica announcement failed", "error", err)
+		}
 		if err := r.Publish(ctx, loaded()...); err != nil {
 			slog.Warn("key location refresh failed", "error", err)
 		}
@@ -158,6 +166,73 @@ func (r *Registry) Run(ctx context.Context, loaded func() []string) {
 		case <-t.C:
 		}
 	}
+}
+
+// announce lists this replica for Peers. A key's record names one holder only,
+// but several replicas can hold the same key.
+func (r *Registry) announce(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	now := time.Now()
+	pipe := r.rdb.Pipeline()
+	pipe.ZAdd(ctx, podsKey, redis.Z{Score: float64(now.UnixMilli()), Member: r.self})
+	pipe.ZRemRangeByScore(ctx, podsKey, "-inf", strconv.FormatInt(now.Add(-recordTTL).UnixMilli(), 10))
+	pipe.Expire(ctx, podsKey, 2*recordTTL)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// Peers returns the forward addresses of the other replicas seen lately. As with
+// Lookup, only private addresses are returned.
+func (r *Registry) Peers(ctx context.Context) ([]string, error) {
+	if r == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	all, err := r.rdb.ZRangeByScore(ctx, podsKey, &redis.ZRangeBy{
+		Min: strconv.FormatInt(time.Now().Add(-recordTTL).UnixMilli(), 10), Max: "+inf"}).Result()
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(all, func(a string) bool { return a == r.self || !isPodAddr(a) }), nil
+}
+
+// RecordSignOut notes that userID signed out everywhere, for replicas that miss
+// the direct message.
+func (r *Registry) RecordSignOut(ctx context.Context, userID string) error {
+	if r == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	now := time.Now()
+	pipe := r.rdb.Pipeline()
+	pipe.ZAdd(ctx, signOutsKey, redis.Z{Score: float64(now.UnixMilli()), Member: userID})
+	pipe.ZRemRangeByScore(ctx, signOutsKey, "-inf", strconv.FormatInt(now.Add(-signOutsKept).UnixMilli(), 10))
+	pipe.Expire(ctx, signOutsKey, signOutsKept)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// SignOuts returns the recent sign-outs: user ID -> when (unix ms).
+func (r *Registry) SignOuts(ctx context.Context) (map[string]int64, error) {
+	if r == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	zs, err := r.rdb.ZRangeWithScores(ctx, signOutsKey, 0, -1).Result()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]int64, len(zs))
+	for _, z := range zs {
+		if id, ok := z.Member.(string); ok {
+			out[id] = int64(z.Score)
+		}
+	}
+	return out, nil
 }
 
 // isPodAddr accepts only "private-ip:port": the form a pod address takes.

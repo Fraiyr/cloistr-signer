@@ -508,6 +508,7 @@ func main() {
 			refreshCtx, stopRefresh := context.WithCancel(ctx)
 			stopKeyLocationRefresh = stopRefresh
 			go reg.Run(refreshCtx, nip46Signer.LoadedKeyPubkeys)
+			go apiHandler.RunSignOutSweep(ctx)
 			forwardServer = &http.Server{
 				Addr:         ":" + cfg.ForwardPort,
 				Handler:      apiHandler.ForwardHandler(),

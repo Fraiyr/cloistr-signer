@@ -70,6 +70,17 @@ type keyPublisher interface {
 	Forget(ctx context.Context, pubkey string) error
 }
 
+// peerLister is implemented by locators that know every replica.
+type peerLister interface {
+	Peers(ctx context.Context) ([]string, error)
+}
+
+// signOutLog is implemented by locators that carry sign-outs between replicas.
+type signOutLog interface {
+	RecordSignOut(ctx context.Context, userID string) error
+	SignOuts(ctx context.Context) (map[string]int64, error)
+}
+
 // forwardedRequest is the sealed payload: everything the holder needs to
 // re-run the session request as the user.
 type forwardedRequest struct {
@@ -349,49 +360,68 @@ type evictRequest struct {
 	Pubkeys []string `json:"pubkeys"`
 }
 
-// evictRemote tells the replica(s) holding these keys to drop them. Best
-// effort: account deletion has already removed the account, grants and
-// sessions, and a replica that misses this evicts the key on its next use
-// (Signer.evictIfKeyDeleted) or restart.
+// evictRemote tells every other replica to drop these keys. Any of them may hold
+// a key: a start restores the same keys on all of them. Best effort: what a
+// replica misses it finds in the sign-out record (sweepSignOuts), or, for a
+// deleted account, on the key's next use (Signer.evictIfKeyDeleted).
 func (f *forwarder) evictRemote(ctx context.Context, pubkeys []string) {
-	byAddr := map[string][]string{}
-	for _, pk := range pubkeys {
-		if addr, ok := f.locator.Lookup(ctx, pk); ok {
-			byAddr[addr] = append(byAddr[addr], pk)
+	addrs := map[string]bool{}
+	if p, ok := f.locator.(peerLister); ok {
+		peers, err := p.Peers(ctx)
+		if err != nil {
+			slog.Warn("remote key eviction: cannot list the replicas", "error", err)
+		}
+		for _, addr := range peers {
+			addrs[addr] = true
 		}
 	}
-	for addr, pks := range byAddr {
-		if !f.allowAnyAddr {
-			host, _, err := net.SplitHostPort(addr)
-			if ip := net.ParseIP(host); err != nil || ip == nil || !ip.IsPrivate() {
-				continue
-			}
+	for _, pk := range pubkeys {
+		if addr, ok := f.locator.Lookup(ctx, pk); ok {
+			addrs[addr] = true
 		}
-		plain, err := json.Marshal(evictRequest{Pubkeys: pks})
-		if err != nil {
-			continue
+	}
+	var wg sync.WaitGroup
+	for addr := range addrs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			f.evictAt(ctx, addr, pubkeys)
+		}()
+	}
+	wg.Wait()
+}
+
+func (f *forwarder) evictAt(ctx context.Context, addr string, pks []string) {
+	if !f.allowAnyAddr {
+		host, _, err := net.SplitHostPort(addr)
+		if ip := net.ParseIP(host); err != nil || ip == nil || !ip.IsPrivate() {
+			return
 		}
-		nonce := make([]byte, f.aead.NonceSize())
-		if _, err := rand.Read(nonce); err != nil {
-			continue
-		}
-		ts := strconv.FormatInt(time.Now().Unix(), 10)
-		sealed := f.aead.Seal(nil, nonce, plain, []byte("evict|"+ts))
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+evictPath, bytes.NewReader(sealed))
-		if err != nil {
-			continue
-		}
-		req.Header.Set(hdrFwdTs, ts)
-		req.Header.Set(hdrFwdNonce, hex.EncodeToString(nonce))
-		resp, err := f.client.Do(req)
-		if err != nil {
-			slog.Warn("remote key eviction failed", "addr", addr, "keys", len(pks), "error", err)
-			continue
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusNoContent {
-			slog.Warn("remote key eviction refused", "addr", addr, "status", resp.StatusCode)
-		}
+	}
+	plain, err := json.Marshal(evictRequest{Pubkeys: pks})
+	if err != nil {
+		return
+	}
+	nonce := make([]byte, f.aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return
+	}
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	sealed := f.aead.Seal(nil, nonce, plain, []byte("evict|"+ts))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+evictPath, bytes.NewReader(sealed))
+	if err != nil {
+		return
+	}
+	req.Header.Set(hdrFwdTs, ts)
+	req.Header.Set(hdrFwdNonce, hex.EncodeToString(nonce))
+	resp, err := f.client.Do(req)
+	if err != nil {
+		slog.Warn("remote key eviction failed", "addr", addr, "keys", len(pks), "error", err)
+		return
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		slog.Warn("remote key eviction refused", "addr", addr, "status", resp.StatusCode)
 	}
 }
 

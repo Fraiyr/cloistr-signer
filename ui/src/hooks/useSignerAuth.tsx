@@ -253,8 +253,10 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
   const signOut = useCallback(async (everywhere: boolean) => {
     try {
       await (everywhere ? apiClient.logoutEverywhere() : apiClient.logout());
-    } catch {
-      // Ignore logout errors
+    } catch (err) {
+      // This page can always forget its own sign-in. But "everywhere" that did
+      // not happen must not look as if it had: stay, and let the page say so.
+      if (everywhere) throw err;
     }
     // Drop the KEK from memory BEFORE clearing auth state. Order matters:
     // a malicious logout race could otherwise still see the KEK active.

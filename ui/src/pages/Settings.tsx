@@ -6,6 +6,7 @@ import type { PasskeyRegistrationFinishRequest, LightningKey } from '../types/ap
 
 export function SettingsPage() {
   const { user, logout, logoutEverywhere } = useSignerAuth();
+  const [everywhereFailed, setEverywhereFailed] = useState(false);
 
   return (
     <div>
@@ -81,10 +82,22 @@ export function SettingsPage() {
             <button className="btn btn-danger" onClick={logout}>
               Log Out
             </button>
-            <button className="btn btn-danger" onClick={logoutEverywhere} data-testid="logout-everywhere">
+            <button
+              className="btn btn-danger"
+              onClick={() => {
+                setEverywhereFailed(false);
+                logoutEverywhere().catch(() => setEverywhereFailed(true));
+              }}
+              data-testid="logout-everywhere"
+            >
               Sign Out Everywhere
             </button>
           </div>
+          {everywhereFailed && (
+            <div className="auth-error" role="alert" style={{ marginTop: '12px' }}>
+              Signing out everywhere did not work, so you may still be signed in elsewhere. Please try again.
+            </div>
+          )}
         </div>
 
         {/* Export a key */}

@@ -1,0 +1,84 @@
+package api
+
+import (
+	"context"
+	"log/slog"
+	"time"
+)
+
+// Signing out everywhere promises "locks your keys", and every replica can hold
+// them. The others are told at once (evictRemote). One that misses that finds the
+// sign-out in the shared record within signOutSweepEvery.
+//
+// The record, and not merely "this user has no session": a session that ran out
+// by itself does not stop the user's connected apps.
+
+const signOutSweepEvery = 20 * time.Second
+
+// unloadUserKeysEverywhere drops the keys userID has to unlock, on this replica
+// and on all others. Call it after the user's sessions are deleted.
+func (h *Handler) unloadUserKeysEverywhere(ctx context.Context, userID string) {
+	pubkeys := h.unloadUserVaultKeys(ctx, userID)
+	if h.forward == nil {
+		return
+	}
+	if l, ok := h.forward.locator.(signOutLog); ok {
+		if err := l.RecordSignOut(ctx, userID); err != nil {
+			slog.Error("sign-out not recorded for the other replicas", "user_id", userID, "error", err)
+		}
+	}
+	if len(pubkeys) > 0 {
+		h.forward.evictRemote(ctx, pubkeys)
+	}
+}
+
+// RunSignOutSweep applies recorded sign-outs until ctx ends.
+func (h *Handler) RunSignOutSweep(ctx context.Context) {
+	done := map[string]int64{}
+	t := time.NewTicker(signOutSweepEvery)
+	defer t.Stop()
+	for {
+		h.sweepSignOuts(ctx, done)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// sweepSignOuts drops the keys of users who signed out everywhere and have not
+// signed in again. done holds the sign-outs dealt with already.
+func (h *Handler) sweepSignOuts(ctx context.Context, done map[string]int64) {
+	if h.forward == nil {
+		return
+	}
+	l, ok := h.forward.locator.(signOutLog)
+	if !ok {
+		return
+	}
+	outs, err := l.SignOuts(ctx)
+	if err != nil {
+		slog.Warn("sign-out sweep: cannot read the record", "error", err)
+		return
+	}
+	for userID := range done {
+		if _, ok := outs[userID]; !ok {
+			delete(done, userID)
+		}
+	}
+	for userID, at := range outs {
+		if done[userID] == at {
+			continue
+		}
+		sessions, err := h.storage.ListUserSessions(ctx, userID)
+		if err != nil {
+			slog.Warn("sign-out sweep: cannot list sessions; trying again", "user_id", userID, "error", err)
+			continue
+		}
+		if len(sessions) == 0 {
+			h.unloadUserVaultKeys(ctx, userID)
+		}
+		done[userID] = at
+	}
+}

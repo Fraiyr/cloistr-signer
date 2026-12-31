@@ -113,6 +113,10 @@ func TestSignOut_ReportsFailure(t *testing.T) {
 		if rec.Code != http.StatusInternalServerError {
 			t.Errorf("%s: status %d, want 500", name, rec.Code)
 		}
+		// Still signed in, so still with the cookie: a second try must find them.
+		if c := rec.Result().Cookies(); len(c) != 0 {
+			t.Errorf("%s: cookies touched although the sessions live: %v", name, c)
+		}
 	}
 }
 
@@ -147,7 +151,7 @@ func TestSignOut_RestoreBesideIt(t *testing.T) {
 	pk := addVaultKey(t, store, "u")
 
 	restored := make(chan struct{})
-	go func() { h.restoreVaultKeys(t.Context(), maxRestoreTokens); close(restored) }()
+	go func() { _, _ = h.restoreVaultKeys(t.Context(), maxRestoreTokens, nil); close(restored) }()
 	<-opening
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
