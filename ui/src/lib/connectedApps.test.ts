@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import apiClient from '../api/client';
+import apiClient, { ApiRequestError } from '../api/client';
 import type { ConnectedApp, Key } from '../types/api';
-import { accessUntil, appName, day, mayDo, newestFirst } from './connectedApps';
+import { accessUntil, appName, clean, day, mayDo, newestFirst, removeFailed } from './connectedApps';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -53,7 +53,22 @@ describe('what a row says', () => {
     expect(appName(app())).toBe('Unnamed app');
   });
 
+  it('shows no disguised or endless names', () => {
+    expect(clean('  Cloistr\u202Eliam\u200B \n\t Drive\u0000 ')).toBe('Cloistrliam Drive');
+    expect([...clean('\u{1F600}'.repeat(100))]).toHaveLength(60);
+    expect(appName(app({ custom_name: '\u200B', app_name: ' \u202E ' }))).toBe('Unnamed app');
+  });
+
+  it('claims that access remains only after a clear refusal', () => {
+    expect(removeFailed(new ApiRequestError('key not found', 404))).toMatch(/still has access.*key not found/);
+    for (const e of [new ApiRequestError('HTTP 504', 504), new TypeError('Failed to fetch')]) {
+      expect(removeFailed(e)).toMatch(/may still have access/);
+    }
+  });
+
   it('says what the app may do', () => {
+    expect(mayDo(app({ methods: ['all'] }))).toMatch(/^Everything/);
+    expect(mayDo(app({ methods: ['cloistr_ecdh_tag'] }))).toBe('Find your private group threads');
     expect(mayDo(app())).toMatch(/^Everything/);
     expect(mayDo(app({ methods: ['sign_event', 'nip44_decrypt'], allowed_kinds: [1, 7] }))).toBe(
       'Sign (kinds 1, 7 only), Read private messages',

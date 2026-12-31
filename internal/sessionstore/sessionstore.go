@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -170,24 +171,33 @@ func (s *Store) ListUserSessions(ctx context.Context, userID string) ([]*storage
 	sessions := make([]*storage.UserSession, 0, len(ids))
 	now := time.Now()
 	var stale []string
-	for _, id := range ids {
-		data, err := s.rdb.Get(ctx, s.sessKey(id)).Bytes()
-		if err == redis.Nil {
-			stale = append(stale, id) // session expired; prune from the index
-			continue
+	// In batches: an account can have thousands, and one by one they took longer
+	// than opTimeout.
+	for batch := range slices.Chunk(ids, 500) {
+		keys := make([]string, len(batch))
+		for i, id := range batch {
+			keys[i] = s.sessKey(id)
 		}
+		values, err := s.rdb.MGet(ctx, keys...).Result()
 		if err != nil {
 			return nil, err
 		}
-		var r sessionRecord
-		if err := json.Unmarshal(data, &r); err != nil {
-			continue
+		for i, id := range batch {
+			data, ok := values[i].(string)
+			if !ok {
+				stale = append(stale, id) // session expired; prune from the index
+				continue
+			}
+			var r sessionRecord
+			if err := json.Unmarshal([]byte(data), &r); err != nil {
+				continue
+			}
+			if now.After(r.ExpiresAt) {
+				stale = append(stale, id)
+				continue
+			}
+			sessions = append(sessions, r.toSession())
 		}
-		if now.After(r.ExpiresAt) {
-			stale = append(stale, id)
-			continue
-		}
-		sessions = append(sessions, r.toSession())
 	}
 	if len(stale) > 0 {
 		_ = s.rdb.SRem(ctx, s.userKey(userID), toAny(stale)...).Err()

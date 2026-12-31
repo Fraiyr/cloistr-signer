@@ -449,7 +449,12 @@ UI's "Log Out" uses this; "Sign Out Everywhere" uses `/users/logout`.
 
 **Headers:** `Authorization: Bearer <token>` (or the `auth_token` cookie)
 
-**Response:** `200 {"message": "signed out of this session"}`
+**Query:** `account=<pubkey hex>` (optional): the account the page shows. If it
+is not one of the signed-in person's keys (threshold keys included), the answer
+is `409 account_mismatch` and nothing changes, the cookies included.
+
+**Response:** `200 {"message": "signed out of this session"}`, with
+`"account": "<pubkey>"` when one was named
 
 ### GET /api/v1/session
 

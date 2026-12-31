@@ -1,11 +1,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -175,28 +175,39 @@ func TestRecovery_RemovesAppAccess(t *testing.T) {
 	}
 }
 
-// Threshold keys can have grants too. On SQLite: the memory store refuses them.
-func TestDeleteAppAccess_ThresholdKeys(t *testing.T) {
-	store, err := storage.NewSQLiteStorage(filepath.Join(t.TempDir(), "signer.db"))
-	if err != nil {
-		t.Fatal(err)
+// grantStore adds grants on keys that the memory store refuses (threshold keys);
+// Postgres allows them.
+type grantStore struct {
+	storage.Storage
+	grants map[string]string // key -> app
+}
+
+func (g grantStore) ListPermissions(_ context.Context, key string) ([]*storage.Permission, error) {
+	if app, ok := g.grants[key]; ok {
+		return []*storage.Permission{{KeyID: key, UserPubkey: app}}, nil
 	}
-	h := &Handler{storage: store}
+	return nil, nil
+}
+
+func (g grantStore) DeletePermission(_ context.Context, key, _ string) error {
+	delete(g.grants, key)
+	return nil
+}
+
+// Threshold keys can have grants too. Those of other people stay.
+func TestDeleteAppAccess_ThresholdKeys(t *testing.T) {
 	own, other := strings.Repeat("a3", 32), strings.Repeat("a4", 32)
+	store := grantStore{storage.NewMemoryStorage(), map[string]string{own: "app", other: "app"}}
 	for pk, owner := range map[string]string{own: "u", other: "v"} {
 		if err := store.CreateFrostKey(t.Context(), &storage.FrostKey{ID: pk[:16], Name: owner, Pubkey: pk, OwnerID: owner}); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.SetPermission(t.Context(), &storage.Permission{KeyID: pk, UserPubkey: "app", Methods: []string{"*"}}); err != nil {
-			t.Fatal(err)
-		}
 	}
+	h := &Handler{storage: store}
 	if err := h.deleteAppAccess(t.Context(), "u", nil); err != nil {
 		t.Fatal(err)
 	}
-	for pk, want := range map[string]int{own: 0, other: 1} {
-		if p, err := store.ListPermissions(t.Context(), pk); err != nil || len(p) != want {
-			t.Errorf("%s: %d grants, %v; want %d", pk[:4], len(p), err, want)
-		}
+	if _, left := store.grants[own]; left || len(store.grants) != 1 {
+		t.Errorf("grants left: %v; want only the other person's", store.grants)
 	}
 }

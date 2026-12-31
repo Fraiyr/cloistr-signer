@@ -1504,11 +1504,17 @@ func (h *Handler) handleDeletePermission(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
+	// The consent too: with it, a removed app would be let back in without asking.
+	// It goes first: if this fails, the app is still listed and can be tried again.
+	if err := h.storage.RevokeAppConsent(r.Context(), claims.UserID, pubkey); err != nil && !errors.Is(err, storage.ErrConsentNotFound) {
+		slog.Error("failed to revoke app consent", "key", keyID, "user", shorten.ID(pubkey), "error", err)
+		h.errorResponse(w, http.StatusInternalServerError, "failed to delete permission")
+		return
+	}
 	if err := h.storage.DeletePermission(r.Context(), key.Pubkey, pubkey); err != nil {
 		h.errorResponse(w, http.StatusInternalServerError, "failed to delete permission")
 		return
 	}
-
 	slog.Info("deleted permission", "key", keyID, "user", shorten.ID(pubkey))
 	w.WriteHeader(http.StatusNoContent)
 }

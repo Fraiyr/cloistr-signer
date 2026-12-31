@@ -2,6 +2,7 @@ package sessionstore
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -265,5 +266,40 @@ func TestVaultMarks(t *testing.T) {
 	}
 	if mr.Exists(s.sessKey(in.ID)) {
 		t.Error("a signed-out session came back")
+	}
+}
+
+// An account with thousands of sessions gets all of them, across batches, in a
+// few requests, and the gone ones are pruned.
+func TestListUserSessions_Many(t *testing.T) {
+	s, mr := newTestStore(t)
+	const n = 1203
+	for i := range n {
+		sess := sampleSession()
+		sess.ID = "sess-" + strconv.Itoa(i)
+		if err := s.CreateUserSession(t.Context(), sess); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, i := range []int{0, 499, 500, 1202} {
+		mr.Del(s.sessKey("sess-" + strconv.Itoa(i)))
+	}
+	before := mr.CommandCount()
+	got, err := s.ListUserSessions(t.Context(), "user-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used := mr.CommandCount() - before; used > 10 {
+		t.Errorf("%d requests to the store, want a few", used)
+	}
+	ids := map[string]bool{}
+	for _, sess := range got {
+		ids[sess.ID] = true
+	}
+	if len(got) != n-4 || len(ids) != n-4 || ids["sess-500"] {
+		t.Errorf("%d sessions (%d different), want %d", len(got), len(ids), n-4)
+	}
+	if left, err := mr.SMembers(s.userKey("user-1")); err != nil || len(left) != n-4 {
+		t.Errorf("index has %d entries, %v; want %d", len(left), err, n-4)
 	}
 }

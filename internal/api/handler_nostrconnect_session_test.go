@@ -474,3 +474,46 @@ func TestHandleNostrConnectSession_UnlockFinishesWithoutKeyRefuses(t *testing.T)
 		t.Errorf("refusal took %v; it should follow the finished unlock, not the full wait limit", d)
 	}
 }
+
+// An app the person removed asks again on a key that asks, although they approved
+// it once.
+func TestDeletePermission_ForgetsConsent(t *testing.T) {
+	h, store := testHandler(t)
+	key := seedUserAndKey(t, store)
+	key.RequireApproval = true
+	if err := store.UpdateKey(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	unlockKey(h, key)
+	token := makeSessionToken(t, h, testUserIDSess)
+	connect := func(consent bool) NostrConnectSessionResponse {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"uri": validNostrConnectURI(testClientPubkey, "wss://relay.cloistr.xyz", "TestApp"), "key_id": key.ID, "consent": consent})
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rr := httptest.NewRecorder()
+		h.handleNostrConnectSession(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("connect: status %d: %s", rr.Code, rr.Body)
+		}
+		var resp NostrConnectSessionResponse
+		if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	connect(true)
+	if connect(false).ConsentRequired {
+		t.Fatal("setup: an approved app was asked about again")
+	}
+	req := httptest.NewRequest(http.MethodDelete, "/", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rr := httptest.NewRecorder()
+	h.handleDeletePermission(rr, req, key.ID, testClientPubkey)
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("remove: status %d: %s", rr.Code, rr.Body)
+	}
+	if !connect(false).ConsentRequired {
+		t.Error("the removed app was let back in without asking")
+	}
+}
