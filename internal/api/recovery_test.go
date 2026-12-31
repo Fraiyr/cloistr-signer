@@ -116,7 +116,7 @@ func signChallenge(t *testing.T, priv, challenge string, createdAt time.Time) st
 	ev := nostr.Event{
 		Kind:      recoveryAuthKind,
 		CreatedAt: nostr.Timestamp(createdAt.Unix()),
-		Tags:      nostr.Tags{{"challenge", challenge}},
+		Tags:      nostr.Tags{{"challenge", challenge}, {signer.ConfirmTag, signer.ConfirmRecovery}},
 		Content:   "cloistr account recovery",
 	}
 	if err := ev.Sign(priv); err != nil {

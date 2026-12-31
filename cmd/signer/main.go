@@ -205,26 +205,10 @@ func main() {
 	}
 
 	// Initialize Vault client for per-user key encryption
-	var vaultClient *vault.Client
-	if cfg.Vault.Enabled && cfg.Vault.Address != "" {
-		var err error
-		vaultClient, err = vault.NewClient(&vault.Config{
-			Address:    cfg.Vault.Address,
-			Token:      cfg.Vault.Token,
-			MountPath:  cfg.Vault.MountPath,
-			SkipVerify: cfg.Vault.SkipVerify,
-		})
-		if err != nil {
-			slog.Error("failed to initialize vault client", "error", err)
-			os.Exit(1)
-		}
-		// Verify Vault is reachable
-		if err := vaultClient.HealthCheck(context.Background()); err != nil {
-			slog.Warn("vault health check failed - per-user key encryption unavailable", "error", err)
-			vaultClient = nil
-		} else {
-			slog.Info("vault client initialized", "address", cfg.Vault.Address)
-		}
+	vaultClient, err := newVaultClient(cfg.Vault)
+	if err != nil {
+		slog.Error("failed to initialize vault client", "error", err)
+		os.Exit(1)
 	}
 
 	// Initialize NIP-46 signer
@@ -554,8 +538,8 @@ func main() {
 	apiHandler.StartDraining()
 	time.Sleep(drain)
 
-	// Graceful shutdown with timeout. Budget against the pod's 45s grace:
-	// preStop 5s + drain 10s + this 25s = 40s, leaving 5s before SIGKILL.
+	// Graceful shutdown with timeout. Budget against the pod's 50s grace: preStop
+	// 5s + drain 15s + this 25s + 4s for the signer's own requests = 49s.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer shutdownCancel()
 
@@ -712,6 +696,30 @@ func newRelayPrefsClient() (*relayprefs.Client, error) {
 // configureStaySignedIn builds the SESSION_SEALER sealer. A sealer that can't be
 // built (no Vault, unwritable key file) falls back to none -- session-only, as
 // before -- rather than stopping the signer.
+// newVaultClient returns nil if Vault is not set up. A Vault that does not
+// answer right now is no reason to go without: the client stays, and what needs
+// Vault (the key restore above all) asks again.
+func newVaultClient(cfg config.VaultConfig) (*vault.Client, error) {
+	if !cfg.Enabled || cfg.Address == "" {
+		return nil, nil
+	}
+	c, err := vault.NewClient(&vault.Config{
+		Address:    cfg.Address,
+		Token:      cfg.Token,
+		MountPath:  cfg.MountPath,
+		SkipVerify: cfg.SkipVerify,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := c.HealthCheck(context.Background()); err != nil {
+		slog.Warn("vault does not answer yet; going on with the client", "address", cfg.Address, "error", err)
+	} else {
+		slog.Info("vault client initialized", "address", cfg.Address)
+	}
+	return c, nil
+}
+
 func configureStaySignedIn(h *api.Handler, cfg *config.Config, vaultClient *vault.Client) {
 	ss := cfg.StaySignedIn
 	var transit seal.Transit

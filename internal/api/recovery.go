@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -41,6 +43,8 @@ import (
 //	POST /api/v1/recovery/challenge  {username}
 //	  -> {challenge, expires_at}          server-issued nonce, bound to the account
 //	POST /api/v1/recovery/complete   {challenge, signed_event, new_password, [nsec]}
+//	  signed_event: kind 27235 with the tags ["challenge", <challenge>] and
+//	  ["cloistr-confirm", "recover-account"]
 //	  -> {keys_recovered, keys_needing_reimport}
 //
 // What survives the reset, and why:
@@ -341,6 +345,14 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// A threshold key cannot vouch for a recovery: it signs only together with
+	// this signer, for someone who is signed in already.
+	if threshold, err := h.isThresholdKey(r.Context(), record.UserID, keys, pubkey); err != nil || threshold {
+		slog.Warn("recovery refused: identity is a threshold key, or that is unknown", "user_id", record.UserID, "error", err)
+		h.errorResponse(w, http.StatusUnauthorized, "invalid proof of key possession")
+		return
+	}
+
 	user, err := h.storage.GetUser(r.Context(), record.UserID)
 	if err != nil {
 		h.errorResponse(w, http.StatusInternalServerError, "recovery failed")
@@ -388,8 +400,28 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 
 	// Vault's userpass copy must follow, or the account authenticates to the
 	// signer with the new password and to Vault with the old one -- which would
-	// strand every vault: key behind a credential nobody holds.
-	vaultReset := h.resetVaultCredential(r.Context(), user.ID, req.NewPassword)
+	// strand every vault: key behind a credential nobody holds. Beside the
+	// sign-out and with its own limit, so that a slow store cannot use it up.
+	vaultDone := make(chan bool, 1)
+	go func() {
+		ctx, cancel := signOutContext(r)
+		defer cancel()
+		vaultDone <- h.resetVaultCredential(ctx, user.ID, req.NewPassword)
+	}()
+
+	// Whoever got in must not stay in after the owner took the account back, and
+	// neither must an app they connected. The grants go after the sessions, which
+	// could make new ones.
+	ctx, cancel := signOutContext(r)
+	defer cancel()
+	endErr := h.signOutEverywhere(ctx, user.ID, "account recovered")
+	grantCtx, cancelGrants := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
+	defer cancelGrants()
+	if err := h.deleteAppAccess(grantCtx, keys); err != nil {
+		slog.Error("recovery: app access not fully removed", "user_id", user.ID, "error", err)
+		endErr = errors.Join(endErr, err)
+	}
+	vaultReset := <-vaultDone
 
 	// Anything still passphrase-wrapped was sealed with the forgotten password.
 	// Name those keys plainly rather than let the user discover them missing.
@@ -407,14 +439,57 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 		"user_id", user.ID, "username", user.Username,
 		"proven_pubkey", safePubkeyPrefix(pubkey),
 		"keys_recovered", recovered, "keys_stranded", len(stranded),
-		"vault_credential_reset", vaultReset)
+		"vault_credential_reset", vaultReset, "all_access_ended", endErr == nil)
 
+	if endErr != nil {
+		h.jsonResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": "your new password is set, but not every other sign-in and connected app could be removed; " +
+				"sign in with it, choose Sign Out Everywhere and check your connected apps",
+			"vault_credential_reset": vaultReset,
+		})
+		return
+	}
 	h.jsonResponse(w, http.StatusOK, recoveryCompleteResponse{
 		Message:              "password reset; sign in with your new password",
 		KeysRecovered:        recovered,
 		KeysNeedingReimport:  stranded,
 		VaultCredentialReset: vaultReset,
 	})
+}
+
+// isThresholdKey reports whether pubkey, one of userID's keys, is signed for in
+// shares, of which this signer holds one or more.
+func (h *Handler) isThresholdKey(ctx context.Context, userID string, keys []*storage.Key, pubkey string) (bool, error) {
+	for _, k := range keys {
+		if k.Pubkey == pubkey && k.KeyType == storage.KeyTypeFrostUser {
+			return true, nil
+		}
+	}
+	// Only the user's own: anyone can import a share under somebody else's pubkey.
+	own, err := h.storage.ListFrostKeysByOwner(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	for _, k := range own {
+		if k.Pubkey == pubkey {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// deleteAppAccess removes every app's grant on keys. It goes on after an error,
+// to remove what it can.
+func (h *Handler) deleteAppAccess(ctx context.Context, keys []*storage.Key) error {
+	var errs []error
+	for _, k := range keys {
+		perms, err := h.storage.ListPermissions(ctx, k.Pubkey)
+		errs = append(errs, err)
+		for _, p := range perms {
+			errs = append(errs, h.storage.DeletePermission(ctx, k.Pubkey, p.UserPubkey))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // verifyRecoveryProof checks the signed event and returns the pubkey it proves.
@@ -432,6 +507,9 @@ func verifyRecoveryProof(signedEvent, challenge string) (string, error) {
 	}
 	if ev.Kind != recoveryAuthKind {
 		return "", fmt.Errorf("unexpected event kind %d", ev.Kind)
+	}
+	if !signer.IsRecoveryProof(ev.Tags) {
+		return "", fmt.Errorf("signed event is not marked as a recovery proof")
 	}
 
 	// Constant-time so the comparison cannot be used to grind out a valid nonce.

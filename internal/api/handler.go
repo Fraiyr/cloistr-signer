@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2579,34 +2580,39 @@ func (h *Handler) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Unregister user's Vault-encrypted keys from signer runtime
-	h.unloadUserVaultKeys(r.Context(), claims.UserID)
+	ctx, cancel := signOutContext(r)
+	defer cancel()
 
-	// Sign-out ends "stay signed in": drop every seal and lock those keys.
-	h.revokeUserSeals(r.Context(), claims.UserID, "signed out")
-
-	// Revoke Vault tokens for all sessions before deleting them
-	if h.vaultClient != nil && h.config.Vault.Enabled {
-		sessions, err := h.storage.ListUserSessions(r.Context(), claims.UserID)
-		if err == nil {
-			for _, session := range sessions {
-				if session.VaultToken != "" {
-					if err := h.vaultClient.RevokeToken(r.Context(), session.VaultToken); err != nil {
-						slog.Warn("failed to revoke vault token", "error", err, "session_id", session.ID)
-					}
-				}
-			}
-		}
+	if err := h.signOutEverywhere(ctx, claims.UserID, "signed out"); err != nil {
+		h.errorResponse(w, http.StatusInternalServerError, "could not sign out everywhere, please try again")
+		return
 	}
 
-	// Delete all sessions for this user
-	h.storage.DeleteUserSessions(r.Context(), claims.UserID)
+	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "logged out successfully"})
+}
+
+// signOutEverywhere ends everything that keeps anyone signed in to userID or
+// acting for them: sessions, Vault tokens, seals, app consents and loaded keys.
+func (h *Handler) signOutEverywhere(ctx context.Context, userID, why string) error {
+	// The sessions go first: they are what keeps anyone signed in, and what a
+	// key restore running beside this looks at. The keys go last.
+	_, endErr := h.endSessions(ctx, userID, "")
+
+	// This ends "stay signed in": drop every seal and lock those keys.
+	h.revokeUserSeals(ctx, userID, why)
 
 	// Revoke all SSO app consents so cross-subdomain apps must re-consent
 	// after next login (unified-auth-design §5 central logout).
-	h.storage.RevokeAllAppConsents(r.Context(), claims.UserID)
+	consentErr := h.storage.RevokeAllAppConsents(ctx, userID)
 
-	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "logged out successfully"})
+	// Unregister user's Vault-encrypted keys from signer runtime
+	h.unloadUserVaultKeys(ctx, userID)
+
+	err := errors.Join(endErr, consentErr)
+	if err != nil {
+		slog.Error("sign out everywhere: not complete", "user_id", userID, "reason", why, "error", err)
+	}
+	return err
 }
 
 // handleSessionLogout: POST /api/v1/users/session/logout ends only the session
@@ -2629,28 +2635,32 @@ func (h *Handler) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 		done()
 		return
 	}
-	sess, err := h.storage.GetUserSession(r.Context(), claims.SessionID)
+	ctx, cancel := signOutContext(r)
+	defer cancel()
+	sess, err := h.storage.GetUserSession(ctx, claims.SessionID)
+	if err != nil && !errors.Is(err, storage.ErrSessionNotFound) {
+		slog.Error("session logout: read session", "user_id", claims.UserID, "session_id", claims.SessionID, "error", err)
+		h.errorResponse(w, http.StatusInternalServerError, "could not end the session")
+		return
+	}
 	if err != nil || sess.UserID != claims.UserID {
 		done()
 		return
 	}
-	if sess.VaultToken != "" && h.vaultClient != nil && h.config.Vault.Enabled {
-		if err := h.vaultClient.RevokeToken(r.Context(), sess.VaultToken); err != nil {
-			slog.Warn("failed to revoke vault token", "error", err, "session_id", sess.ID)
-		}
-	}
-	if _, err := h.storage.DeleteSessionSealsBySession(r.Context(), sess.ID); err != nil {
-		slog.Warn("session logout: delete seals", "session_id", sess.ID, "error", err)
-	}
-	if err := h.storage.DeleteUserSession(r.Context(), sess.ID); err != nil {
+	// The session first: a slow Vault must not keep it alive.
+	if err := h.storage.DeleteUserSession(ctx, sess.ID); err != nil {
 		slog.Error("session logout: delete session", "user_id", claims.UserID, "session_id", sess.ID, "error", err)
 		h.errorResponse(w, http.StatusInternalServerError, "could not end the session")
 		return
 	}
+	if _, err := h.storage.DeleteSessionSealsBySession(ctx, sess.ID); err != nil {
+		slog.Error("session logout: delete seals", "session_id", sess.ID, "error", err)
+	}
+	h.revokeVaultTokens(ctx, []*storage.UserSession{sess})
 	slog.Info("signed out of one session", "user_id", claims.UserID, "session_id", sess.ID)
-	if !h.hasLiveSession(r.Context(), claims.UserID) {
-		h.unloadUserVaultKeys(r.Context(), claims.UserID)
-		h.revokeUserSeals(r.Context(), claims.UserID, "last session signed out")
+	if !h.hasLiveSession(ctx, claims.UserID) {
+		h.revokeUserSeals(ctx, claims.UserID, "last session signed out")
+		h.unloadUserVaultKeys(ctx, claims.UserID)
 		slog.Info("last session signed out: keys unloaded", "user_id", claims.UserID)
 	}
 	done()
@@ -2902,9 +2912,10 @@ func (h *Handler) handleUserChangePassword(w http.ResponseWriter, r *http.Reques
 	// them), then unlock again with the new password and re-seal only this session,
 	// with the same mode and expiry, under fresh seals. A pre-change seal (or split
 	// half) never opens anything afterwards.
-	ctx := r.Context()
+	ctx, cancel := signOutContext(r)
+	defer cancel()
 	stay, stayResp := h.regrantForSession(ctx, claims.SessionID)
-	ended := h.endSessions(ctx, user.ID, claims.SessionID)
+	ended, endErr := h.endSessions(ctx, user.ID, claims.SessionID)
 	dropped := h.revokeUserSeals(ctx, user.ID, "password changed")
 	if h.stay != nil {
 		var vaultToken string
@@ -2935,6 +2946,11 @@ func (h *Handler) handleUserChangePassword(w http.ResponseWriter, r *http.Reques
 	slog.Info("password changed", "username", user.Username, "user_id", user.ID, "keys_rewrapped", rewrapped,
 		"sessions_ended", ended, "seals_dropped", dropped, "resealed", stay != nil)
 
+	if endErr != nil {
+		h.errorResponse(w, http.StatusInternalServerError,
+			"your password is changed, but not every other sign-in could be ended; please sign out everywhere")
+		return
+	}
 	h.jsonResponse(w, http.StatusOK, ChangePasswordResponse{Message: "password changed successfully", StaySignedIn: stayResp})
 }
 
@@ -3264,8 +3280,13 @@ func (h *Handler) handleUserSessions(w http.ResponseWriter, r *http.Request) {
 	case http.MethodDelete:
 		// Ends every session, this one included, so the caller is signed out too:
 		// clear its cookies the way sign-out does.
-		h.revokeUserSeals(r.Context(), claims.UserID, "all sessions revoked")
-		h.endSessions(r.Context(), claims.UserID, "")
+		ctx, cancel := signOutContext(r)
+		defer cancel()
+		h.revokeUserSeals(ctx, claims.UserID, "all sessions revoked")
+		if _, err := h.endSessions(ctx, claims.UserID, ""); err != nil {
+			h.errorResponse(w, http.StatusInternalServerError, "could not end all sessions, please try again")
+			return
+		}
 		h.clearBrowserCookies(w, r, claims)
 		h.jsonResponse(w, http.StatusOK, map[string]string{"message": "all sessions revoked"})
 
@@ -3807,7 +3828,7 @@ const userTokenRenewInterval = 6 * time.Hour
 // failed and the client retried forever.
 //
 // Intended to run in a goroutine; returns when ctx is cancelled. The first pass
-// is deferred by one interval because RestoreVaultKeysOnStartup already runs
+// is deferred by one interval because RestoreKeysOnStartup already runs
 // one at boot.
 func (h *Handler) StartUserTokenRenewal(ctx context.Context) {
 	if h.vaultClient == nil {
@@ -3989,88 +4010,181 @@ func (h *Handler) vaultRefreshConcurrency() int {
 	return h.config.VaultRefreshConcurrency
 }
 
+// restoreRetryEvery is the pause before asking an unavailable Vault again; it
+// doubles with every try, up to a minute.
+var restoreRetryEvery = 5 * time.Second
+
 // RestoreKeysOnStartup runs both startup restores, Vault sessions and "stay
 // signed in" seals, and then lets the signer report ready (Signer.IsReady).
+//
+// While Vault cannot be asked, it does not: the replica this one replaces has
+// the keys and must stay. The signer's own deadline ends that wait.
+//
+// Renewing every session's token comes after ready: one account can hold
+// thousands, which took 15 minutes in production, and no key waits for it. Users
+// still without their keys are then tried once more, all their tokens this time.
 func (h *Handler) RestoreKeysOnStartup(ctx context.Context) {
+	if h.vaultClient == nil && h.config.Vault.Enabled {
+		slog.Error("startup vault restore: no Vault client, keys cannot be restored")
+		h.reconcileSeals(ctx)
+		return
+	}
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); h.RestoreVaultKeysOnStartup(ctx) }()
+	go func() {
+		defer wg.Done()
+		// Goes on past the deadline: the keys are still missing then.
+		for wait := restoreRetryEvery; !h.restoreVaultKeys(ctx, maxRestoreTokens); wait = min(2*wait, time.Minute) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+		}
+	}()
 	go func() { defer wg.Done(); h.reconcileSeals(ctx) }()
 	wg.Wait()
 	h.signer.MarkStartupLoadDone()
+	h.refreshUserVaultTokens(ctx)
+	h.restoreVaultKeys(ctx, 0)
 }
 
-// RestoreVaultKeysOnStartup walks every user, picks their most recent active
-// session, and loads that user's Vault-encrypted keys into the signer runtime
-// using the stored Vault token. Without this, a pod restart leaves every
-// user's keys un-subscribed at the relay layer until each user re-logs-in,
-// silently breaking NIP-46 signing.
-func (h *Handler) RestoreVaultKeysOnStartup(ctx context.Context) {
-	if h.vaultClient == nil {
-		return
+// maxRestoreTokens is how many of a user's tokens a restore tries.
+const maxRestoreTokens = 5
+
+// vaultUnavailable reports an error in which Vault did not decide anything: no
+// answer, a server error or a rate limit.
+func vaultUnavailable(err error) bool {
+	return err != nil && (!strings.Contains(err.Error(), "status 4") || strings.Contains(err.Error(), "status 429"))
+}
+
+// liveVaultToken returns the token of the newest of sessions (newest first)
+// that Vault still renews, or "" if there is none among the first limit tokens
+// (0: all). Renewing also keeps a token that is close to its end alive for the
+// restore. An error means Vault could not be asked.
+func (h *Handler) liveVaultToken(ctx context.Context, sessions []*storage.UserSession, limit int) (string, error) {
+	tried := make(map[string]bool)
+	for _, sess := range sessions {
+		token := sess.VaultToken
+		if token == "" || tried[token] || sess.VaultTokenDeadAt != nil {
+			continue
+		}
+		if limit > 0 && len(tried) == limit {
+			break
+		}
+		tried[token] = true
+		_, err := h.vaultClient.RenewToken(ctx, token)
+		if vaultUnavailable(err) {
+			return "", err
+		}
+		if !isVaultForbidden(err) {
+			return token, nil // not refused: it may still open the keys
+		}
 	}
+	return "", nil
+}
 
-	// Renew before restoring. After a long pod downtime a session's token can
-	// be alive but close to its TTL; renewing first turns a restore that would
-	// have 403'd into one that succeeds. This also performs the one-time
-	// migration of each userpass role to periodic tokens.
-	h.refreshUserVaultTokens(ctx)
+// restoreOutcome is what a restore did for one user.
+type restoreOutcome int
 
+const (
+	restoreNothing     restoreOutcome = iota // no Vault key, or no session with a token
+	restoreLoaded                            // all Vault keys are loaded
+	restoreFailed                            // no live token, or a key did not open
+	restoreUnavailable                       // Vault or the store could not be asked
+)
+
+// restoreVaultKeys loads the Vault-encrypted keys of every user who has a live
+// session, using the Vault token stored with it. Without this, a pod restart
+// leaves every user's keys un-subscribed at the relay layer until each user
+// re-logs-in, silently breaking NIP-46 signing. Users whose keys are loaded
+// already cost no Vault call. It reports whether everybody could be decided on;
+// false means that Vault could not be asked for someone.
+func (h *Handler) restoreVaultKeys(ctx context.Context, tokenLimit int) bool {
+	if h.vaultClient == nil {
+		return true
+	}
 	users, err := h.storage.ListUsers(ctx)
 	if err != nil {
 		slog.Error("startup vault restore: failed to list users", "error", err)
-		return
+		return false
 	}
 
-	var usersRestored, keysRestored int32
+	var count [restoreUnavailable + 1]atomic.Int32
 	sem := make(chan struct{}, h.vaultRefreshConcurrency())
 	var wg sync.WaitGroup
 	for _, user := range users {
-		user := user
 		sem <- struct{}{}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-
-			sessions, err := h.storage.ListUserSessions(ctx, user.ID)
-			if err != nil {
-				slog.Warn("startup vault restore: failed to list sessions", "user_id", user.ID, "error", err)
-				return
-			}
-
-			// Sessions come back ordered by created_at DESC and filtered to
-			// non-expired. Pick the newest one that has a Vault token and
-			// whose token hasn't already been marked unrenewable.
-			var vaultToken string
-			for _, sess := range sessions {
-				if sess.VaultToken != "" && sess.VaultTokenDeadAt == nil {
-					vaultToken = sess.VaultToken
-					break
-				}
-			}
-			if vaultToken == "" {
-				return
-			}
-
-			loaded := h.loadUserVaultKeysCount(ctx, user.ID, vaultToken)
-			if loaded > 0 {
-				atomic.AddInt32(&usersRestored, 1)
-				atomic.AddInt32(&keysRestored, int32(loaded))
-			}
+			count[h.restoreUserVaultKeys(ctx, user.ID, tokenLimit)].Add(1)
 		}()
 	}
 	wg.Wait()
 
 	slog.Info("startup vault restore complete",
-		"users_restored", usersRestored,
-		"keys_restored", keysRestored,
+		"users_restored", count[restoreLoaded].Load(),
+		"users_failed", count[restoreFailed].Load(),
+		"users_vault_unavailable", count[restoreUnavailable].Load(),
+		"users_nothing_to_restore", count[restoreNothing].Load(),
 		"users_total", len(users),
 	)
+	return count[restoreUnavailable].Load() == 0
+}
+
+func (h *Handler) restoreUserVaultKeys(ctx context.Context, userID string, tokenLimit int) restoreOutcome {
+	keys, err := h.storage.ListKeys(ctx, userID)
+	if err != nil {
+		slog.Warn("startup vault restore: failed to list keys", "user_id", userID, "error", err)
+		return restoreUnavailable
+	}
+	keys = slices.DeleteFunc(keys, func(k *storage.Key) bool { return !crypto.IsVaultEncrypted(k.EncryptedNsec) })
+	if len(keys) == 0 {
+		return restoreNothing
+	}
+	allLoaded := func() bool {
+		return !slices.ContainsFunc(keys, func(k *storage.Key) bool { return !h.signer.IsKeyLoaded(k.Pubkey) })
+	}
+	if allLoaded() {
+		return restoreLoaded
+	}
+
+	sessions, err := h.storage.ListUserSessions(ctx, userID)
+	if err != nil {
+		slog.Warn("startup vault restore: failed to list sessions", "user_id", userID, "error", err)
+		return restoreUnavailable
+	}
+	if !slices.ContainsFunc(sessions, func(s *storage.UserSession) bool { return s.VaultToken != "" && s.VaultTokenDeadAt == nil }) {
+		return restoreNothing
+	}
+	// Newest first; not every store returns them that way.
+	slices.SortStableFunc(sessions, func(a, b *storage.UserSession) int { return b.CreatedAt.Compare(a.CreatedAt) })
+	token, err := h.liveVaultToken(ctx, sessions, tokenLimit)
+	if err != nil {
+		slog.Warn("startup vault restore: Vault could not be asked", "user_id", userID, "error", err)
+		return restoreUnavailable
+	}
+	if token != "" {
+		h.loadUserVaultKeysCount(ctx, userID, token)
+		// Signed out everywhere meanwhile? Sign-out deletes the sessions before
+		// it unloads the keys, so either this sees it, or that unload comes
+		// after this load.
+		if left, err := h.storage.ListUserSessions(ctx, userID); err == nil && len(left) == 0 {
+			h.unloadUserVaultKeys(ctx, userID)
+			return restoreNothing
+		}
+	}
+	if !allLoaded() {
+		slog.Warn("startup vault restore: keys not restored", "user_id", userID, "live_token", token != "")
+		return restoreFailed
+	}
+	return restoreLoaded
 }
 
 // loadUserVaultKeysCount is loadUserVaultKeys but returns the count of keys
-// registered so callers can aggregate (used by RestoreVaultKeysOnStartup).
+// registered.
 // Verifies the decrypted private key derives the expected pubkey before
 // registering, so a corrupt decrypt does not silently register a key that
 // will then fail every signing request.
