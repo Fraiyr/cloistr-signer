@@ -266,6 +266,8 @@ function DeleteAccountCard({ username, mfaEnabled, onDeleted }: { username: stri
     onError: (err: Error) => setError(err.message),
   });
 
+  const { data: thresholdKeys } = useQuery({ queryKey: ['frost-keys'], queryFn: () => apiClient.listFrostKeys() });
+
   const canSubmit = acknowledged && password !== '' && confirm === username && (!mfaEnabled || mfaCode !== '');
 
   return (
@@ -280,8 +282,12 @@ function DeleteAccountCard({ username, mfaEnabled, onDeleted }: { username: stri
       </p>
       <p style={{ marginBottom: '12px' }}>
         Deleting your account removes your sign-in, the keys kept here and every app connection.{' '}
-        <strong>It does NOT remove your mail, files, tasks, calendar, addresses or posts.</strong> Delete those first:
-        afterwards you can no longer do it, unless you kept your key.
+        <strong>
+          It does NOT remove your saved passwords (Vault), mail, files, tasks, calendar, addresses or posts.
+        </strong>{' '}
+        Delete those first: afterwards you can no longer do it, unless you kept your key.
+        {(thresholdKeys?.length ?? 0) > 0 &&
+          ' You own a threshold key: its other holders lose the share kept here together with your account.'}
       </p>
       <label style={{ display: 'flex', gap: '8px', alignItems: 'flex-start', marginBottom: '16px' }}>
         <input type="checkbox" checked={acknowledged} onChange={(e) => setAcknowledged(e.target.checked)} />
