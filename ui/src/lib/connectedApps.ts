@@ -94,6 +94,18 @@ export function mayDo(app: ConnectedApp): string {
   return [...words].join(', ') || 'See your public key';
 }
 
+/** Why connected apps can go quiet: a key made at sign-up is locked with the
+ * password, and only a kept sign-in opens it again after a restart. */
+export const APPS_AFTER_UPDATE =
+  'When we update Cloistr, a key made at sign-up is locked again, and apps cannot use it until you sign in ' +
+  'with your password. To keep your apps working, choose "Until I sign out" when you sign in.';
+
+export function everywhereFailed(disconnectApps: boolean): string {
+  return disconnectApps
+    ? 'Not everything worked: you may still be signed in elsewhere, and some apps may still have access. Please try again.'
+    : 'Signing out everywhere did not work, so you may still be signed in elsewhere. Please try again.';
+}
+
 export function day(iso?: string): string | null {
   const d = iso ? new Date(iso) : null;
   // Go's zero time means that no date was recorded.

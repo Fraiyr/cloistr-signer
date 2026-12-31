@@ -58,7 +58,7 @@ export interface SignerAuthContextValue extends SignerAuthState {
   /** Sign out of this session only and clear local state */
   logout: () => Promise<void>;
   /** Sign out of every session of the account and clear local state */
-  logoutEverywhere: () => Promise<void>;
+  logoutEverywhere: (disconnectApps?: boolean) => Promise<void>;
   /** Clear local state only, once the account itself is deleted */
   forgetSignIn: () => void;
   /** Whether user is authenticated with signer backend */
@@ -272,8 +272,8 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
     }
     forgetSignIn();
   }, [forgetSignIn]);
-  const logoutEverywhere = useCallback(async () => {
-    await apiClient.logoutEverywhere();
+  const logoutEverywhere = useCallback(async (disconnectApps = false) => {
+    await apiClient.logoutEverywhere(disconnectApps);
     forgetSignIn();
   }, [forgetSignIn]);
 

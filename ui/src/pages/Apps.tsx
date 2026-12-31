@@ -3,7 +3,9 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import apiClient, { ApiRequestError } from '../api/client';
 import { useSignerAuth } from '../hooks/useSignerAuth';
 import type { ConnectedApp } from '../types/api';
-import { accessUntil,
+import {
+  APPS_AFTER_UPDATE,
+  accessUntil,
   appName,
   clean,
   day,
@@ -73,6 +75,7 @@ export function AppsPage() {
             others, the name and address are what the app said about itself, and we do not check them. Look first at
             those that may do everything: they were connected with a link. Remove any you do not recognise.
           </p>
+          <p style={{ color: 'var(--signer-text-muted)', fontSize: '14px' }}>{APPS_AFTER_UPDATE}</p>
           {apps.length > 1 && (
             <button
               type="button"

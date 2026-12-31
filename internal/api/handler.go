@@ -2615,6 +2615,9 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 // EVERYWHERE: every session and its Vault token, every seal, the loaded keys
 // and every app consent. To end only the caller's own login, use
 // POST /api/v1/users/session/logout (handleSessionLogout).
+//
+// An app connected with a link works again after the next sign-in, which loads
+// the key. ?apps=disconnect removes every app's grant and unused connect link too.
 func (h *Handler) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	if r.Method != http.MethodPost {
@@ -2626,7 +2629,12 @@ func (h *Handler) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 	// caller has no signer session (e.g. logged in via nostrconnect, not password).
 	// Returning 401 here would leave the .cloistr.xyz cookie set and make "sign out"
 	// appear not to work. Server-side cleanup runs only when a session exists.
+	disconnectApps := r.URL.Query().Get("apps") == "disconnect"
 	claims, err := h.validateAuthHeader(r)
+	if err != nil && disconnectApps {
+		h.errorResponse(w, http.StatusUnauthorized, "your apps were not disconnected: please sign in and try again")
+		return
+	}
 	if err != nil {
 		h.clearBrowserCookies(w, r, claims, started)
 		h.jsonResponse(w, http.StatusOK, map[string]string{"message": "logged out"})
@@ -2636,7 +2644,21 @@ func (h *Handler) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := signOutContext(r)
 	defer cancel()
 
+	// The apps go first: if that fails the person is still signed in and can try
+	// again. And once more at the end, for one that a session still alive then
+	// connected in between.
+	if disconnectApps {
+		if err := h.disconnectAllApps(ctx, claims.UserID); err != nil {
+			slog.Error("sign out everywhere: apps not disconnected, nobody signed out", "user_id", claims.UserID, "error", err)
+			h.errorResponse(w, http.StatusInternalServerError, "not every app could be disconnected, so you are still signed in; please try again")
+			return
+		}
+	}
+
 	ended, err := h.signOutEverywhere(ctx, claims.UserID, "signed out")
+	if disconnectApps {
+		err = errors.Join(err, h.disconnectAllApps(ctx, claims.UserID))
+	}
 	// While the sessions live, so does the cookie: without it a second try would
 	// find nobody signed in and answer that all is well.
 	if ended {
@@ -2647,8 +2669,17 @@ func (h *Handler) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slog.Info("signed out everywhere", "user_id", claims.UserID)
+	slog.Info("signed out everywhere", "user_id", claims.UserID, "apps_disconnected", disconnectApps)
 	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "logged out successfully"})
+}
+
+// disconnectAllApps removes every app's access to all of userID's keys.
+func (h *Handler) disconnectAllApps(ctx context.Context, userID string) error {
+	keys, err := h.storage.ListKeys(ctx, userID)
+	if err != nil {
+		return err
+	}
+	return h.deleteAppAccess(ctx, userID, keys)
 }
 
 // signOutEverywhere ends everything that keeps anyone signed in to userID or

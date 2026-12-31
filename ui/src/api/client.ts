@@ -132,9 +132,10 @@ class ApiClient {
     return this.fetch('/users/session/logout', { method: 'POST' });
   }
 
-  /** Sign out everywhere: every session, loaded keys, seals and app consents. */
-  async logoutEverywhere(): Promise<void> {
-    return this.fetch('/users/logout', { method: 'POST' });
+  /** Sign out everywhere: every session, loaded keys, seals and app consents.
+   * Linked apps work again after the next sign-in, unless disconnectApps. */
+  async logoutEverywhere(disconnectApps = false): Promise<void> {
+    return this.fetch(`/users/logout${disconnectApps ? '?apps=disconnect' : ''}`, { method: 'POST' });
   }
 
   async getMe(): Promise<User> {
