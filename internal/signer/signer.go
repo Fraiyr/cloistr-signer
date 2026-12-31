@@ -1082,6 +1082,10 @@ const SignInEndedRefusal = "this sign-in has ended, sign in again: unauthorized"
 // change, expiry. Looked up for every request, so there is nothing to clean up at
 // a sign-out and nothing another replica could miss. If the session store cannot
 // be asked, the grant counts, as a web session does then.
+//
+// This is against forgotten connections, not against somebody who had the sign-in:
+// they can make a grant without a session, as the connect form does. The answer to
+// that is Sign Out Everywhere with "also disconnect all apps".
 func (s *Signer) grantFor(ctx context.Context, keyPubkey, clientPubkey string) (*storage.Permission, error) {
 	perm, err := s.storage.GetPermission(ctx, keyPubkey, clientPubkey)
 	if err != nil || perm.SessionID == "" {
@@ -2970,7 +2974,7 @@ func (s *Signer) waitForAuthorization(ctx context.Context, reqCtx *pendingReques
 			if reqCtx.perm != nil {
 				continue
 			}
-			perm, err := s.storage.GetPermission(ctx, reqCtx.targetPubkey, reqCtx.clientPubkey)
+			perm, err := s.grantFor(ctx, reqCtx.targetPubkey, reqCtx.clientPubkey)
 			if err == nil && s.isMethodAllowed(perm, reqCtx.request.Method) && !s.shouldRequireApproval(ctx, reqCtx.targetPubkey, perm) {
 				slog.Info("cross-replica approval detected via DB poll",
 					"request_id", requestID,

@@ -71,9 +71,9 @@ export function AppsPage() {
       ) : apps.length > 0 ? (
         <div className="card" style={{ overflowX: 'auto' }}>
           <p style={{ color: 'var(--signer-text-muted)', fontSize: '14px', marginTop: 0 }}>
-            These apps can use your keys. "A Cloistr app" is one of our own pages; we checked its address. For all
-            others, the name and address are what the app said about itself, and we do not check them. Look first at
-            those that may do everything: they were connected with a link. Remove any you do not recognise.
+            These apps can use your keys. "Connected from" says on which Cloistr page the connection was made. For
+            all others, the name and address are what the app said about itself, and we do not check them. Look first
+            at those that may do everything: they were connected with a link. Remove any you do not recognise.
           </p>
           <p style={{ color: 'var(--signer-text-muted)', fontSize: '14px' }}>{APPS_AFTER_UPDATE}</p>
           {apps.length > 1 && (
@@ -219,12 +219,10 @@ function AppRow({ row, onRevoke, loading }: { row: AppRowData; onRevoke: () => v
     <tr>
       <td>
         <div style={{ fontWeight: 600 }}>
-          <bdi>{name}</bdi>
+          {app.approved_from ? `Connected from ${app.approved_from}` : <bdi>{name}</bdi>}
         </div>
         {app.approved_from ? (
-          <div style={{ fontSize: '12px' }}>
-            A Cloistr app{row.apps.length > 1 && `, connected ${row.apps.length} times`}
-          </div>
+          row.apps.length > 1 && <div style={{ fontSize: '12px' }}>{row.apps.length} connections</div>
         ) : (
           clean(app.app_url) && (
             <div style={{ fontSize: '12px' }}>
