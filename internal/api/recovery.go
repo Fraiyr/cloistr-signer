@@ -386,10 +386,15 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Whoever got in must not stay in after the owner took the account back.
+	ctx, cancel := signOutContext(r)
+	defer cancel()
+	signOutErr := h.signOutEverywhere(ctx, user.ID, "account recovered")
+
 	// Vault's userpass copy must follow, or the account authenticates to the
 	// signer with the new password and to Vault with the old one -- which would
 	// strand every vault: key behind a credential nobody holds.
-	vaultReset := h.resetVaultCredential(r.Context(), user.ID, req.NewPassword)
+	vaultReset := h.resetVaultCredential(ctx, user.ID, req.NewPassword)
 
 	// Anything still passphrase-wrapped was sealed with the forgotten password.
 	// Name those keys plainly rather than let the user discover them missing.
@@ -407,8 +412,13 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 		"user_id", user.ID, "username", user.Username,
 		"proven_pubkey", safePubkeyPrefix(pubkey),
 		"keys_recovered", recovered, "keys_stranded", len(stranded),
-		"vault_credential_reset", vaultReset)
+		"vault_credential_reset", vaultReset, "signed_out_everywhere", signOutErr == nil)
 
+	if signOutErr != nil {
+		h.errorResponse(w, http.StatusInternalServerError,
+			"your new password is set, but not every other sign-in could be ended; sign in with it and choose Sign Out Everywhere")
+		return
+	}
 	h.jsonResponse(w, http.StatusOK, recoveryCompleteResponse{
 		Message:              "password reset; sign in with your new password",
 		KeysRecovered:        recovered,

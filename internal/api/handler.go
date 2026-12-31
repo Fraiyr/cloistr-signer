@@ -2583,27 +2583,36 @@ func (h *Handler) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := signOutContext(r)
 	defer cancel()
 
-	// The sessions go first: they are what keeps anyone signed in, and what a
-	// key restore running beside this looks at. The keys go last.
-	_, endErr := h.endSessions(ctx, claims.UserID, "")
-
-	// Sign-out ends "stay signed in": drop every seal and lock those keys.
-	h.revokeUserSeals(ctx, claims.UserID, "signed out")
-
-	// Revoke all SSO app consents so cross-subdomain apps must re-consent
-	// after next login (unified-auth-design §5 central logout).
-	consentErr := h.storage.RevokeAllAppConsents(ctx, claims.UserID)
-
-	// Unregister user's Vault-encrypted keys from signer runtime
-	h.unloadUserVaultKeys(ctx, claims.UserID)
-
-	if err := errors.Join(endErr, consentErr); err != nil {
-		slog.Error("sign out everywhere: not complete", "user_id", claims.UserID, "error", err)
+	if err := h.signOutEverywhere(ctx, claims.UserID, "signed out"); err != nil {
 		h.errorResponse(w, http.StatusInternalServerError, "could not sign out everywhere, please try again")
 		return
 	}
 
 	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "logged out successfully"})
+}
+
+// signOutEverywhere ends everything that keeps anyone signed in to userID or
+// acting for them: sessions, Vault tokens, seals, app consents and loaded keys.
+func (h *Handler) signOutEverywhere(ctx context.Context, userID, why string) error {
+	// The sessions go first: they are what keeps anyone signed in, and what a
+	// key restore running beside this looks at. The keys go last.
+	_, endErr := h.endSessions(ctx, userID, "")
+
+	// This ends "stay signed in": drop every seal and lock those keys.
+	h.revokeUserSeals(ctx, userID, why)
+
+	// Revoke all SSO app consents so cross-subdomain apps must re-consent
+	// after next login (unified-auth-design §5 central logout).
+	consentErr := h.storage.RevokeAllAppConsents(ctx, userID)
+
+	// Unregister user's Vault-encrypted keys from signer runtime
+	h.unloadUserVaultKeys(ctx, userID)
+
+	err := errors.Join(endErr, consentErr)
+	if err != nil {
+		slog.Error("sign out everywhere: not complete", "user_id", userID, "reason", why, "error", err)
+	}
+	return err
 }
 
 // handleSessionLogout: POST /api/v1/users/session/logout ends only the session
