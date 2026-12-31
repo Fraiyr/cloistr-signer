@@ -155,11 +155,7 @@ func TestDeleteAccount_RemovesEverythingInOrder(t *testing.T) {
 		t.Errorf("retained = %v, want none", res.Retained)
 	}
 	assertAccountGone(t, h, key)
-	// Login and policy go before the row (step 2) and again after it (step
-	// 4), in case a sign-in re-provisioned them in between.
 	want := []string{
-		"userpass:" + testUserIDSess,
-		"policy:cloistr-user-" + testUserIDSess,
 		"userpass:" + testUserIDSess,
 		"policy:cloistr-user-" + testUserIDSess,
 		"transit:cloistr-user-" + testUserIDSess,
@@ -274,8 +270,8 @@ func assertCannotSignIn(t *testing.T, h *Handler) {
 	}
 }
 
-// Step 3 failing: credentials are already gone; the error is reported and a
-// retry finishes the job.
+// Step 3 failing: the error is reported and a retry finishes the job. Vault has not
+// been asked for anything yet.
 func TestDeleteAccount_DBDeleteFailureReportedAndRetryable(t *testing.T) {
 	h, fs, fv, key := deletionFixture(t)
 	fs.fail["user"] = errors.New("db down")
@@ -283,10 +279,13 @@ func TestDeleteAccount_DBDeleteFailureReportedAndRetryable(t *testing.T) {
 	if _, err := h.deleteAccount(context.Background(), testUserIDSess); err == nil {
 		t.Fatal("expected an error when the account row cannot be deleted")
 	}
-	for _, c := range fv.calls {
-		if c == "transit:cloistr-user-"+testUserIDSess {
-			t.Error("transit key deleted before the account row")
-		}
+	if len(fv.calls) != 0 {
+		t.Errorf("Vault asked before the account row was gone: %v", fv.calls)
+	}
+	// The notes made for the sweep must not cost a living account its Vault objects.
+	h.sweepRetainedDeletions(context.Background())
+	if len(fv.calls) != 0 {
+		t.Errorf("the sweep deleted from Vault for a living account: %v", fv.calls)
 	}
 
 	delete(fs.fail, "user")
@@ -294,6 +293,46 @@ func TestDeleteAccount_DBDeleteFailureReportedAndRetryable(t *testing.T) {
 		t.Fatalf("retry: %v", err)
 	}
 	assertAccountGone(t, h, key)
+}
+
+// lateStore uses up the whole time of the first step, and like a real database
+// does nothing for a caller whose time is up.
+type lateStore struct{ storage.Storage }
+
+func (s lateStore) RevokeAppConsent(ctx context.Context, userID, app string) error {
+	err := s.Storage.RevokeAppConsent(ctx, userID, app)
+	<-ctx.Done()
+	return err
+}
+
+func (s lateStore) DeleteUser(ctx context.Context, id string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return s.Storage.DeleteUser(ctx, id)
+}
+
+// Production 2026-12-31: a Vault that never answered used up the time of the whole
+// deletion, and the row went last: sessions and grants were gone, the account was
+// not. The row has time of its own now, and Vault comes after it.
+func TestDeleteAccount_RowHasItsOwnTime(t *testing.T) {
+	h, fs, fv, key := deletionFixture(t)
+	h.storage = lateStore{fs}
+	fv.slow["userpass"], fv.slow["transit"] = time.Minute, time.Minute
+	old := accountDeleteVaultCallTimeout
+	accountDeleteVaultCallTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { accountDeleteVaultCallTimeout = old })
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	res, err := h.deleteAccount(ctx, testUserIDSess)
+	if err != nil {
+		t.Fatalf("deleteAccount: %v", err)
+	}
+	assertAccountGone(t, h, key)
+	if pending, _ := h.storage.ListRetainedDeletions(t.Context()); len(res.Retained) != 2 || len(pending) != 2 {
+		t.Errorf("retained %v, noted %d; want the login and the transit key", res.Retained, len(pending))
+	}
 }
 
 // Step 4 failing (today's case: the signer policy lacks transit delete):
