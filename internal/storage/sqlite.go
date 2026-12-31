@@ -367,6 +367,18 @@ func (ss *SQLiteStorage) initSchema() error {
 		PRIMARY KEY (user_id, object)
 	);
 
+	-- What happened to an account's safety, for its owner: what and when, no
+	-- address, no app. Swept after 90 days.
+	CREATE TABLE IF NOT EXISTS signer_security_events (
+		id      INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id TEXT NOT NULL REFERENCES signer_web_accounts(id) ON DELETE CASCADE,
+		type    TEXT NOT NULL,
+		ok      BOOLEAN NOT NULL,
+		at      TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_signer_security_events_user ON signer_security_events(user_id, at);
+	CREATE INDEX IF NOT EXISTS idx_signer_security_events_at   ON signer_security_events(at);
+
 	CREATE TABLE IF NOT EXISTS signer_app_consents (
 		user_id     TEXT NOT NULL REFERENCES signer_web_accounts(id) ON DELETE CASCADE,
 		app_id      TEXT NOT NULL,

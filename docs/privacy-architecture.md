@@ -232,6 +232,7 @@ The legitimate retentions are:
 | Account billing artifacts | Required by payment method (mostly empty for LN/Cashu users) | Aggregated where possible |
 | Aggregate quota counters | Enforce per-period limits | Sum-per-period only, not request history |
 | Active-incident debug logs | Real-time troubleshooting | Encrypted to the user's key; user voluntarily decrypts and shares; never available to operator unilaterally |
+| Security events of an account (password, recovery, two-factor, passkeys, wallets, keys exported or removed, apps connected or removed) | So that the owner can see what was done to their account | What and when, for 90 days, then swept; no address, no app, no key; readable by the owner in Settings; goes with the account |
 
 Everything else — per-request IPs, per-request timing, per-key signature counts beyond the quota period, key-to-key associations beyond the user-account boundary — is not retained. The signer is structurally unable to produce records it does not write.
 

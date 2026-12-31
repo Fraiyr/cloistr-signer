@@ -104,6 +104,9 @@ func (a *Attempt) Fail(ctx context.Context, user *storage.User, what string) {
 		if err := g.Store.LockUser(ctx, user.ID, time.Now().Add(g.Auth.LockoutDuration)); err != nil {
 			slog.Warn("failed to lock account", "user_id", user.ID, "error", err)
 		}
+		if err := g.Store.RecordSecurityEvent(ctx, user.ID, storage.SecurityLocked, true); err != nil {
+			slog.Warn("security event not recorded", "user_id", user.ID, "error", err)
+		}
 		slog.Warn("account locked after failed authentication", "user_id", user.ID, "last_failure", what)
 	}
 }

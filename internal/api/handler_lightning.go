@@ -274,6 +274,7 @@ func (h *Handler) handleLNURLAuthCallback(w http.ResponseWriter, r *http.Request
 			return
 		}
 
+		h.noteSecurityEvent(r.Context(), session.BoundUserID, storage.SecurityWalletAdded, true)
 		slog.Info("lightning link successful", "user_id", session.BoundUserID)
 		h.auditLightningKey(r, audit.EventLightningKeyLinked, session.BoundUserID, key, "linked a Lightning wallet key")
 		lnurlOK(w)
@@ -594,6 +595,7 @@ func (h *Handler) handleLightningConfirm(w http.ResponseWriter, r *http.Request)
 			h.errorResponse(w, http.StatusInternalServerError, "could not unlink the key")
 			return
 		}
+		h.noteSecurityEvent(r.Context(), lk.UserID, storage.SecurityWalletRemoved, true)
 		slog.Warn("lightning key rejected at first login: unlinked", "user_id", lk.UserID, "key_id", lk.ID)
 		h.auditLightningKey(r, audit.EventLightningKeyRejected, lk.UserID, lk.LinkingKey,
 			"wallet holder said the account this key opened is not theirs; key unlinked")
@@ -735,6 +737,7 @@ func (h *Handler) handleLightningKeyByID(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityWalletRemoved, true)
 	slog.Info("lightning key unlinked", "user_id", claims.UserID, "key_id", keyID)
 	w.WriteHeader(http.StatusNoContent)
 }

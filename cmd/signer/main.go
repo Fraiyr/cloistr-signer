@@ -463,6 +463,11 @@ func main() {
 				} else if n > 0 {
 					slog.Info("cleaned expired recovery challenges", "count", n)
 				}
+				if n, err := store.DeleteSecurityEventsBefore(cleanupCtx, time.Now().Add(-storage.SecurityEventsKept)); err != nil {
+					slog.Warn("cleanup old security events failed", "error", err)
+				} else if n > 0 {
+					slog.Info("cleaned old security events", "count", n)
+				}
 				cancel()
 			}
 		}

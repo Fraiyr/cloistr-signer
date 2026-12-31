@@ -30,6 +30,7 @@ import type {
   LightningLinkChallengeResponse,
   LightningLinkStatusResponse,
   LightningKey,
+  SecurityEvent,
 } from '../types/api';
 
 const API_BASE = '/api/v1';
@@ -136,6 +137,10 @@ class ApiClient {
    * Linked apps work again after the next sign-in, unless disconnectApps. */
   async logoutEverywhere(disconnectApps = false): Promise<void> {
     return this.fetch(`/users/logout${disconnectApps ? '?apps=disconnect' : ''}`, { method: 'POST' });
+  }
+
+  async listSecurityEvents(): Promise<{ events: SecurityEvent[]; kept_days: number }> {
+    return this.fetch('/users/security-events');
   }
 
   async getMe(): Promise<User> {

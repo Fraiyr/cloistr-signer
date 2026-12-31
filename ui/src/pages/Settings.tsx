@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useSignerAuth } from '../hooks/useSignerAuth';
 import apiClient from '../api/client';
+import { SecurityEventsCard } from '../components/SecurityEventsCard';
 import { APPS_AFTER_UPDATE, everywhereFailed } from '../lib/connectedApps';
 import type { PasskeyRegistrationFinishRequest, LightningKey } from '../types/api';
 
@@ -71,6 +72,8 @@ export function SettingsPage() {
 
         {/* Lightning wallet */}
         <LightningCard />
+
+        <SecurityEventsCard />
 
         {/* Danger Zone */}
         <div className="card" style={{ borderColor: 'var(--signer-danger)' }}>

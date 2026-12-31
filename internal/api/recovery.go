@@ -298,6 +298,7 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 
 	pubkey, err := verifyRecoveryProof(req.SignedEvent, req.Challenge)
 	if err != nil {
+		h.noteRefusedRecovery(r.Context(), record.UserID)
 		slog.Warn("recovery proof rejected", "user_id", record.UserID, "error", err)
 		h.errorResponse(w, http.StatusUnauthorized, "invalid proof of key possession")
 		return
@@ -308,6 +309,7 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 	// they have already demonstrated they hold the account's identity key, so the
 	// fact is worth nothing to them.
 	if h.recoveryDisabled(r.Context(), record.UserID) {
+		h.noteRefusedRecovery(r.Context(), record.UserID)
 		slog.Info("recovery refused: disabled on this account", "user_id", record.UserID)
 		h.errorResponse(w, http.StatusForbidden, "nsec recovery is disabled for this account")
 		return
@@ -338,6 +340,7 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if identityPubkey == "" || subtle.ConstantTimeCompare([]byte(identityPubkey), []byte(pubkey)) != 1 {
+		h.noteRefusedRecovery(r.Context(), record.UserID)
 		slog.Warn("recovery proof did not come from the account's identity key",
 			"user_id", record.UserID, "proved", safePubkeyPrefix(pubkey),
 			"owns_some_key", ownsPubkey(keys, pubkey))
@@ -435,6 +438,7 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	h.noteSecurityEvent(r.Context(), user.ID, storage.SecurityRecovery, true)
 	slog.Info("account recovered via nsec proof",
 		"user_id", user.ID, "username", user.Username,
 		"proven_pubkey", safePubkeyPrefix(pubkey),
@@ -611,6 +615,11 @@ func (h *Handler) handleRecoverySettings(w http.ResponseWriter, r *http.Request)
 			h.errorResponse(w, http.StatusInternalServerError, "failed to save preference")
 			return
 		}
+		typ := storage.SecurityRecoveryOff
+		if *req.Enabled {
+			typ = storage.SecurityRecoveryOn
+		}
+		h.noteSecurityEvent(r.Context(), claims.UserID, typ, true)
 		slog.Info("nsec recovery preference changed", "user_id", claims.UserID, "enabled", *req.Enabled)
 		h.jsonResponse(w, http.StatusOK, map[string]bool{"nsec_recovery_enabled": *req.Enabled})
 	default:

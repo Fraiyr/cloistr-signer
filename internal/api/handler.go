@@ -411,6 +411,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/users/login", h.handleUserLogin)
 	mux.HandleFunc("/api/v1/users/logout", h.handleUserLogout) // sign out everywhere
 	mux.HandleFunc("/api/v1/users/session/logout", h.handleSessionLogout)
+	mux.HandleFunc("/api/v1/users/security-events", h.handleSecurityEvents)
 	mux.HandleFunc("/api/v1/users/stay-signed-in/options", h.handleStaySignedInOptions)
 	mux.HandleFunc("/api/v1/users/stay-signed-in", h.handleStaySignedIn)
 	mux.HandleFunc("/api/v1/users/session/unseal", h.handleSessionUnseal)
@@ -1185,6 +1186,7 @@ func (h *Handler) handleDeleteKey(w http.ResponseWriter, r *http.Request, id str
 		return
 	}
 
+	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityKeyRemoved, true)
 	slog.Info("deleted key", "id", id, "owner", claims.UserID)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1481,6 +1483,7 @@ func (h *Handler) handleSetPermission(w http.ResponseWriter, r *http.Request, ke
 		return
 	}
 
+	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityAppConnected, true)
 	slog.Info("set permission",
 		"key", keyID,
 		"user", shorten.ID(req.UserPubkey),
@@ -1533,6 +1536,7 @@ func (h *Handler) handleDeletePermission(w http.ResponseWriter, r *http.Request,
 		h.errorResponse(w, http.StatusInternalServerError, "failed to delete permission")
 		return
 	}
+	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityAppRemoved, true)
 	slog.Info("deleted permission", "key", keyID, "user", shorten.ID(pubkey))
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -2681,6 +2685,10 @@ func (h *Handler) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityEverywhere, true)
+	if disconnectApps {
+		h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityAppsDisconnected, true)
+	}
 	slog.Info("signed out everywhere", "user_id", claims.UserID, "apps_disconnected", disconnectApps)
 	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "logged out successfully"})
 }
@@ -3153,6 +3161,7 @@ func (h *Handler) handleUserChangePassword(w http.ResponseWriter, r *http.Reques
 		http.SetCookie(w, clearSplitHalfCookie())
 	}
 
+	h.noteSecurityEvent(r.Context(), user.ID, storage.SecurityPasswordChanged, true)
 	slog.Info("password changed", "username", user.Username, "user_id", user.ID, "keys_rewrapped", rewrapped,
 		"sessions_ended", ended, "seals_dropped", dropped, "resealed", stay != nil)
 
@@ -3389,6 +3398,7 @@ func (h *Handler) handleMFAVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.noteSecurityEvent(r.Context(), user.ID, storage.SecurityMFAOn, true)
 	slog.Info("MFA enabled", "username", user.Username, "user_id", user.ID)
 
 	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "MFA enabled successfully"})
@@ -3447,6 +3457,7 @@ func (h *Handler) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.noteSecurityEvent(r.Context(), user.ID, storage.SecurityMFAOff, true)
 	slog.Info("MFA disabled", "username", user.Username, "user_id", user.ID)
 
 	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "MFA disabled successfully"})
@@ -4931,6 +4942,10 @@ func (h *Handler) approveNostrConnect(r *http.Request, key *storage.Key, recordC
 	}
 	h.signer.SendNostrConnectResponse(ctx, key.Pubkey, clientPubkey, relay, secret)
 	logintime.Step(ctx, "ack")
+	// Our own pages connect themselves at every load; that is no news.
+	if sessionID == "" {
+		h.noteSecurityEvent(ctx, key.OwnerID, storage.SecurityAppConnected, true)
+	}
 	logintime.Succeed(ctx)
 	return nil
 }
@@ -5271,6 +5286,7 @@ func (h *Handler) handleNostrConnectRevoke(w http.ResponseWriter, r *http.Reques
 				slog.Debug("revoke: delete permission", "error", dErr, "key", shorten.ID(k.Pubkey), "app", shorten.ID(body.AppID))
 			}
 		}
+		h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityAppRemoved, true)
 		slog.Info("nostrconnect revoked for app", "app_id", shorten.ID(body.AppID), "user_id", claims.UserID)
 		h.jsonResponse(w, http.StatusOK, map[string]string{"message": "app connection revoked"})
 		return
@@ -5291,6 +5307,7 @@ func (h *Handler) handleNostrConnectRevoke(w http.ResponseWriter, r *http.Reques
 			}
 		}
 	}
+	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityAppsDisconnected, true)
 	slog.Info("all nostrconnect apps revoked", "user_id", claims.UserID)
 	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "all app connections revoked"})
 }

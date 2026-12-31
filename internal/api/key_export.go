@@ -122,6 +122,7 @@ func (h *Handler) handleKeyExport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	h.noteSecurityEvent(r.Context(), user.ID, storage.SecurityKeyExported, true)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 	h.jsonResponse(w, http.StatusOK, KeyExportResponse{Format: req.Format, Value: value, Pubkey: key.Pubkey, Npub: npub})

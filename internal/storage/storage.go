@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -795,6 +796,12 @@ type Storage interface {
 	ConsumeRecoveryChallenge(ctx context.Context, id string) (*RecoveryChallenge, error)
 	DeleteExpiredRecoveryChallenges(ctx context.Context) (int, error)
 
+	// Security events of an account, for its owner (see SecurityEvent). They go
+	// with the account, and after SecurityEventsKept.
+	RecordSecurityEvent(ctx context.Context, userID, typ string, ok bool) error
+	ListSecurityEvents(ctx context.Context, userID string, limit int) ([]SecurityEvent, error)
+	DeleteSecurityEventsBefore(ctx context.Context, t time.Time) (int64, error)
+
 	// Lightning key management (LNURL-auth LUD-04)
 	CreateLightningKey(ctx context.Context, key *LightningKey) error
 	GetLightningKeyByLinkingKey(ctx context.Context, linkingKey string) (*LightningKey, error)
@@ -861,6 +868,7 @@ type MemoryStorage struct {
 	users              map[string]*User
 	usersByUsername    map[string]*User
 	retainedDeletions  map[string]*RetainedDeletion // key: userID + "|" + object
+	securityEvents     []memorySecurityEvent
 	usersByEmail       map[string]*User
 	userSessions       map[string]*UserSession
 	userSessionsByUser map[string]map[string]*UserSession // userID -> sessionID -> UserSession
@@ -1769,6 +1777,7 @@ func (m *MemoryStorage) DeleteUser(ctx context.Context, id string) error {
 		}
 	}
 	delete(m.users, id)
+	m.securityEvents = slices.DeleteFunc(m.securityEvents, func(e memorySecurityEvent) bool { return e.userID == id })
 	delete(m.usersByUsername, user.Username)
 	if user.Email != "" {
 		delete(m.usersByEmail, user.Email)

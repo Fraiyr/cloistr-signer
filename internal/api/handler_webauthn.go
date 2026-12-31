@@ -268,6 +268,7 @@ func (h *Handler) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityPasskeyAdded, true)
 	slog.Info("passkey registered", "user_id", claims.UserID, "cred_name", credName)
 	h.jsonResponse(w, http.StatusOK, map[string]interface{}{"success": true})
 }

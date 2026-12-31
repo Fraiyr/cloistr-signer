@@ -206,6 +206,13 @@ export interface FrostKey {
   created_at: string;
 }
 
+/** Something that happened to the account's safety. ok false: tried and refused. */
+export interface SecurityEvent {
+  type: string;
+  ok: boolean;
+  at: string;
+}
+
 export interface FrostSession {
   id: string;
   frost_key_id: string;
