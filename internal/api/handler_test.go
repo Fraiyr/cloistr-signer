@@ -534,6 +534,9 @@ func TestHandleListPermissions(t *testing.T) {
 		KeyID:      pubkey,
 		UserPubkey: "3333333333333333333333333333333333333333333333333333333333333333",
 		Methods:    []string{"sign_event", "ping"},
+		AppName:    "Some App",
+		CustomName: "My label",
+		CreatedAt:  time.Now(),
 	}
 	store.SetPermission(ctx, perm)
 
@@ -553,7 +556,11 @@ func TestHandleListPermissions(t *testing.T) {
 	}
 
 	if len(perms) != 1 {
-		t.Errorf("expected 1 permission, got %d", len(perms))
+		t.Fatalf("expected 1 permission, got %d", len(perms))
+	}
+	// The Apps page tells apps apart by these.
+	if p := perms[0]; p.AppName != "Some App" || p.CustomName != "My label" || p.CreatedAt == nil || p.CreatedAt.IsZero() {
+		t.Errorf("name or date missing: %+v", p)
 	}
 }
 
