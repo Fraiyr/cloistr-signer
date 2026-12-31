@@ -276,9 +276,12 @@ function DeleteAccountCard({ username, mfaEnabled, onDeleted }: { username: stri
       <p style={{ color: 'var(--signer-text-muted)', marginBottom: '12px' }}>
         Before you delete your account, make sure you can still use your identity elsewhere: keep your own copy
         of each key (its nsec or recovery phrase) or move it to another signer first. You can{' '}
-        <a href="#export-key">export each key above</a>. Deleting removes your
-        account, your keys, every app connection and your encrypted key storage from this signer. The signer
-        cannot recover a deleted key.
+        <a href="#export-key">export each key above</a>. The signer cannot recover a deleted key.
+      </p>
+      <p style={{ marginBottom: '12px' }}>
+        Deleting your account removes your sign-in, the keys kept here and every app connection.{' '}
+        <strong>It does NOT remove your mail, files, tasks, calendar, addresses or posts.</strong> Delete those first:
+        afterwards you can no longer do it, unless you kept your key.
       </p>
       <label style={{ display: 'flex', gap: '8px', alignItems: 'flex-start', marginBottom: '16px' }}>
         <input type="checkbox" checked={acknowledged} onChange={(e) => setAcknowledged(e.target.checked)} />
