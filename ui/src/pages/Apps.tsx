@@ -3,7 +3,17 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import apiClient, { ApiRequestError } from '../api/client';
 import { useSignerAuth } from '../hooks/useSignerAuth';
 import type { ConnectedApp } from '../types/api';
-import { accessUntil, appName, day, keyName, mayDo, newestFirst, removeQuestion } from '../lib/connectedApps';
+import { accessUntil,
+  appName,
+  clean,
+  day,
+  keyName,
+  mayDo,
+  newestFirst,
+  removeAllQuestion,
+  removeFailed,
+  removeQuestion,
+} from '../lib/connectedApps';
 
 export function AppsPage() {
   const queryClient = useQueryClient();
@@ -19,7 +29,10 @@ export function AppsPage() {
   });
 
   const revokeMutation = useMutation({
-    mutationFn: (app: ConnectedApp) => apiClient.revokeApp(app.key.id, app.user_pubkey),
+    // One after the other; the first failure ends it and the list shows the rest.
+    mutationFn: async (remove: ConnectedApp[]) => {
+      for (const app of remove) await apiClient.revokeApp(app.key.id, app.user_pubkey);
+    },
     onSettled: () => queryClient.invalidateQueries({ queryKey: ['apps'] }),
   });
 
@@ -33,8 +46,7 @@ export function AppsPage() {
 
       {revokeMutation.isError && (
         <div className="auth-error" role="alert">
-          The app still has access: removing it did not work ({(revokeMutation.error as Error).message}). Please try
-          again.
+          {removeFailed(revokeMutation.error)}
         </div>
       )}
 
@@ -55,9 +67,22 @@ export function AppsPage() {
       ) : apps.length > 0 ? (
         <div className="card" style={{ overflowX: 'auto' }}>
           <p style={{ color: 'var(--signer-text-muted)', fontSize: '14px', marginTop: 0 }}>
-            These apps can use your keys. The name is what the app called itself, so go by when it was connected and
-            last used too. Remove any you do not recognise; an app you still use can be connected again.
+            These apps can use your keys. The name and address are what the app said about itself. We do not check
+            them, so go by when it was connected and last used too. Remove any you do not recognise.
           </p>
+          {apps.length > 1 && (
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={revokeMutation.isPending}
+              onClick={() => {
+                if (window.confirm(removeAllQuestion(apps.length))) revokeMutation.mutate(apps);
+              }}
+              style={{ padding: '4px 12px' }}
+            >
+              {revokeMutation.isPending ? 'Removing...' : 'Remove all'}
+            </button>
+          )}
           <table className="table">
             <thead>
               <tr>
@@ -76,7 +101,7 @@ export function AppsPage() {
                   key={`${app.key.id}:${app.user_pubkey}`}
                   app={app}
                   onRevoke={() => {
-                    if (window.confirm(removeQuestion(app))) revokeMutation.mutate(app);
+                    if (window.confirm(removeQuestion(app))) revokeMutation.mutate([app]);
                   }}
                   loading={revokeMutation.isPending}
                 />
@@ -186,8 +211,14 @@ function AppRow({ app, onRevoke, loading }: { app: ConnectedApp; onRevoke: () =>
   return (
     <tr>
       <td>
-        <div style={{ fontWeight: 600 }}>{name}</div>
-        {app.app_url && <div style={{ fontSize: '12px' }}>{app.app_url}</div>}
+        <div style={{ fontWeight: 600 }}>
+          <bdi>{name}</bdi>
+        </div>
+        {clean(app.app_url) && (
+          <div style={{ fontSize: '12px' }}>
+            <bdi>{clean(app.app_url)}</bdi>
+          </div>
+        )}
         <div style={{ fontSize: '12px', color: 'var(--signer-text-muted)', fontFamily: 'monospace' }}>
           {app.user_pubkey.slice(0, 16)}...
         </div>

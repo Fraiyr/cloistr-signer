@@ -493,9 +493,7 @@ func (h *Handler) completeLightningLogin(w http.ResponseWriter, r *http.Request,
 		slog.Warn("lightning status: create db session failed", "user_id", user.ID, "error", err)
 	}
 
-	now := time.Now()
-	user.LastLoginAt = &now
-	_ = h.storage.UpdateUser(r.Context(), user)
+	_ = h.storage.UpdateLastLogin(r.Context(), user.ID, time.Now())
 
 	slog.Info("lightning login successful", "user_id", user.ID, "username", user.Username)
 

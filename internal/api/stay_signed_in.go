@@ -648,6 +648,16 @@ func shortPK(pk string) string {
 // expiry has fallen this far behind now + idle window.
 const slideRenewEvery = time.Hour
 
+// sealsWrittenWithin is how long after a sign-in its seals may still be missing:
+// they are written in the background, once the keys are open.
+const sealsWrittenWithin = time.Minute
+
+var (
+	errNotSliding    = errors.New("this sign-in has a fixed lifetime")
+	errSealsPending  = errors.New("the sign-in's seals are not written yet")
+	errRenewedLately = errors.New("renewed less than an hour ago")
+)
+
 func (h *Handler) idleWindow() time.Duration {
 	d := h.config.StaySignedIn.IdleDays
 	if d < 1 {
@@ -668,46 +678,53 @@ func (h *Handler) capAtMaxDays(signedInAt, exp time.Time) time.Time {
 
 // slideSession renews an "until I sign out" session: its expiry, its seals'
 // expiry and a fresh token all move to now + idle window (capped by max days).
-// Returns ok=false for sessions that don't slide. With force, a token is issued
-// even when the renewal itself is throttled (the explicit refresh call).
-func (h *Handler) slideSession(ctx context.Context, claims *auth.JWTClaims, force bool) (token string, exp time.Time, ok bool) {
+// It returns errNotSliding for sessions that don't slide, and any other error if
+// that cannot be told now. With force, a token is issued even when the renewal
+// itself is throttled (the explicit refresh call).
+func (h *Handler) slideSession(ctx context.Context, claims *auth.JWTClaims, force bool) (token string, exp time.Time, err error) {
 	if h.stay == nil || claims == nil || claims.SessionID == "" {
-		return "", time.Time{}, false
+		return "", time.Time{}, errNotSliding
 	}
 	seals, err := h.storage.ListSessionSealsBySession(ctx, claims.SessionID)
 	if err != nil {
-		return "", time.Time{}, false
+		return "", time.Time{}, err
 	}
 	sliding := false
 	for _, sl := range seals {
 		sliding = sliding || sl.Sliding
 	}
-	if !sliding {
-		return "", time.Time{}, false
+	if !sliding && (len(seals) > 0 || !force) {
+		return "", time.Time{}, errNotSliding
 	}
 	sess, err := h.storage.GetUserSession(ctx, claims.SessionID)
 	if err != nil {
-		return "", time.Time{}, false
+		return "", time.Time{}, err
+	}
+	if !sliding {
+		if h.now().Sub(sess.CreatedAt) < sealsWrittenWithin {
+			return "", time.Time{}, errSealsPending
+		}
+		return "", time.Time{}, errNotSliding
 	}
 	exp = sess.ExpiresAt
 	next := h.capAtMaxDays(sess.CreatedAt, h.now().Add(h.idleWindow())).Truncate(time.Second)
 	if next.Sub(sess.ExpiresAt) >= slideRenewEvery {
 		if err := h.storage.ExtendUserSession(ctx, sess.ID, next); err != nil {
 			slog.Warn("stay signed in: session renewal failed", "error", err)
-			return "", time.Time{}, false
+			return "", time.Time{}, err
 		}
 		if _, err := h.storage.ExtendSessionSeals(ctx, sess.ID, next); err != nil {
 			slog.Warn("stay signed in: seal renewal failed", "error", err)
 		}
 		exp = next
 	} else if !force {
-		return "", time.Time{}, false
+		return "", time.Time{}, errRenewedLately
 	}
 	token, exp, err = auth.GenerateJWTWithSessionUntil(h.authConfig, claims.UserID, claims.Username, sess.ID, exp)
 	if err != nil {
-		return "", time.Time{}, false
+		return "", time.Time{}, err
 	}
-	return token, exp, true
+	return token, exp, nil
 }
 
 // POST /api/v1/users/session/refresh -> {"token","expires_at"} for an "until I sign
@@ -722,8 +739,15 @@ func (h *Handler) handleSessionRefresh(w http.ResponseWriter, r *http.Request) {
 		h.errorResponse(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	tok, exp, ok := h.slideSession(r.Context(), claims, true)
-	if !ok {
+	tok, exp, err := h.slideSession(r.Context(), claims, true)
+	if err != nil && !errors.Is(err, errNotSliding) {
+		// Not a "no": a client that hears 409 stops asking for good.
+		slog.Warn("session refresh: cannot tell now", "user_id", claims.UserID, "error", err)
+		w.Header().Set("Retry-After", "10")
+		h.errorResponse(w, http.StatusServiceUnavailable, "please try again in a moment")
+		return
+	}
+	if err != nil {
 		h.errorResponseCode(w, http.StatusConflict, "not_sliding", "this sign-in has a fixed lifetime; sign in again when it ends")
 		return
 	}
@@ -834,7 +858,7 @@ func (h *Handler) endSessions(ctx context.Context, userID, keep string) (int, er
 			continue
 		}
 		if err := h.storage.DeleteUserSession(ctx, s.ID); err != nil {
-			slog.Error("end sessions: delete", "user_id", userID, "session_id", s.ID, "error", err)
+			slog.Error("end sessions: delete", "user_id", userID, "session_id", shorten.To(s.ID, 8), "error", err)
 			errs = append(errs, err)
 			continue
 		}
@@ -872,7 +896,7 @@ func (h *Handler) revokeVaultTokens(ctx context.Context, sessions []*storage.Use
 				defer wg.Done()
 				defer func() { <-sem }()
 				if err := h.vaultClient.RevokeToken(ctx, s.VaultToken); err != nil {
-					slog.Warn("failed to revoke vault token", "error", err, "session_id", s.ID)
+					slog.Warn("failed to revoke vault token", "error", err, "session_id", shorten.To(s.ID, 8))
 				}
 			}()
 		}

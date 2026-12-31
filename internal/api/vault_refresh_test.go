@@ -2,8 +2,10 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +32,11 @@ func fakeVaultServer(t *testing.T, renew func(w http.ResponseWriter, r *http.Req
 		switch {
 		case r.URL.Path == "/v1/auth/token/renew-self":
 			renew(w, r)
+		case r.URL.Path == "/v1/sys/health":
+			// Vault is as well as its renewals are.
+			rec := httptest.NewRecorder()
+			renew(rec, r)
+			w.WriteHeader(rec.Code)
 		case strings.Contains(r.URL.Path, "/transit/decrypt/"):
 			var in map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&in)
@@ -527,4 +534,45 @@ func TestRestoreKeysOnStartup_KeepsTryingAfterDeadline(t *testing.T) {
 	if !h.signer.IsKeyLoaded(pk) {
 		t.Error("the key was given up on")
 	}
+}
+
+// One user whose data cannot be read does not hold up a start: the others get
+// their keys, and the start ends.
+func TestRestoreKeysOnStartup_GivesUpOnOneUser(t *testing.T) {
+	prev := restoreRetryEvery
+	restoreRetryEvery = time.Millisecond
+	t.Cleanup(func() { restoreRetryEvery = prev })
+	srv := fakeVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"auth":{"lease_duration":3600}}`))
+	})
+	h, store := testHandler(t)
+	h.vaultClient = mustVaultClient(t, srv.URL)
+	var pks []string
+	for _, u := range []string{"fine", "broken"} {
+		createUserWithSession(t, store, u, "tok-"+u, time.Now().Add(time.Hour), nil)
+		pks = append(pks, addVaultKey(t, store, u))
+	}
+	h.storage = brokenUserStore{store, "broken"}
+	done := make(chan struct{})
+	go func() { h.RestoreKeysOnStartup(t.Context()); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the start never ended")
+	}
+	if !h.signer.IsReady() || !h.signer.IsKeyLoaded(pks[0]) {
+		t.Errorf("ready %v, the other user's key loaded %v", h.signer.IsReady(), h.signer.IsKeyLoaded(pks[0]))
+	}
+}
+
+type brokenUserStore struct {
+	storage.Storage
+	user string
+}
+
+func (s brokenUserStore) ListUserSessions(ctx context.Context, id string) ([]*storage.UserSession, error) {
+	if id == s.user {
+		return nil, errors.New("cannot read")
+	}
+	return s.Storage.ListUserSessions(ctx, id)
 }

@@ -387,12 +387,7 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 		h.errorResponse(w, http.StatusInternalServerError, "failed to hash password")
 		return
 	}
-	user.PasswordHash = hash
-	// A recovery is also the end of a lockout: the holder of the key has proven
-	// themselves, and leaving the counter set would lock them straight back out.
-	user.FailedLoginAttempts = 0
-	user.LockedUntil = nil
-	if err := h.storage.UpdateUser(r.Context(), user); err != nil {
+	if err := h.storage.UpdatePassword(r.Context(), user.ID, hash); err != nil {
 		slog.Error("recovery: failed to update password", "error", err, "user_id", user.ID)
 		h.errorResponse(w, http.StatusInternalServerError, "failed to update password")
 		return
@@ -414,12 +409,17 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 	// could make new ones.
 	ctx, cancel := signOutContext(r)
 	defer cancel()
-	endErr := h.signOutEverywhere(ctx, user.ID, "account recovered")
+	_, endErr := h.signOutEverywhere(ctx, user.ID, "account recovered")
 	grantCtx, cancelGrants := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 	defer cancelGrants()
-	if err := h.deleteAppAccess(grantCtx, keys); err != nil {
+	if err := h.deleteAppAccess(grantCtx, user.ID, keys); err != nil {
 		slog.Error("recovery: app access not fully removed", "user_id", user.ID, "error", err)
 		endErr = errors.Join(endErr, err)
+	}
+	// A recovery is also the end of a lockout: the holder of the key has proven
+	// themselves, and leaving the counter set would lock them straight back out.
+	if err := h.storage.UnlockUser(grantCtx, user.ID); err != nil {
+		slog.Error("recovery: password set, but the lockout was not lifted", "error", err, "user_id", user.ID)
 	}
 	vaultReset := <-vaultDone
 
@@ -478,15 +478,25 @@ func (h *Handler) isThresholdKey(ctx context.Context, userID string, keys []*sto
 	return false, nil
 }
 
-// deleteAppAccess removes every app's grant on keys. It goes on after an error,
-// to remove what it can.
-func (h *Handler) deleteAppAccess(ctx context.Context, keys []*storage.Key) error {
-	var errs []error
+// deleteAppAccess removes every app's grant on keys and on userID's threshold
+// keys, after the connect links that
+// would give a new one. It goes on after an error, to remove what it can.
+func (h *Handler) deleteAppAccess(ctx context.Context, userID string, keys []*storage.Key) error {
+	threshold, err := h.storage.ListFrostKeysByOwner(ctx, userID)
+	errs := []error{err}
+	var pubkeys []string
 	for _, k := range keys {
-		perms, err := h.storage.ListPermissions(ctx, k.Pubkey)
+		pubkeys = append(pubkeys, k.Pubkey)
+	}
+	for _, k := range threshold {
+		pubkeys = append(pubkeys, k.Pubkey)
+	}
+	for _, pk := range pubkeys {
+		errs = append(errs, h.storage.DeleteUnusedBunkerSecrets(ctx, pk))
+		perms, err := h.storage.ListPermissions(ctx, pk)
 		errs = append(errs, err)
 		for _, p := range perms {
-			errs = append(errs, h.storage.DeletePermission(ctx, k.Pubkey, p.UserPubkey))
+			errs = append(errs, h.storage.DeletePermission(ctx, pk, p.UserPubkey))
 		}
 	}
 	return errors.Join(errs...)

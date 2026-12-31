@@ -109,7 +109,8 @@ func (ss *SQLiteStorage) initSchema() error {
 		locked_until TEXT,
 		created_at TEXT NOT NULL DEFAULT (datetime('now')),
 		last_login_at TEXT,
-		last_login_ip TEXT
+		last_login_ip TEXT,
+		signed_out_at TEXT
 	);
 
 	-- Web sessions
@@ -1979,14 +1980,56 @@ func (ss *SQLiteStorage) UpdateUser(ctx context.Context, user *User) error {
 
 	_, err := ss.db.ExecContext(ctx, `
 		UPDATE signer_web_accounts SET
-			email = ?, password_hash = ?, mfa_enabled = ?, mfa_secret = ?,
+			email = ?, mfa_enabled = ?, mfa_secret = ?,
 			backup_codes = ?, backup_codes_used = ?, failed_login_attempts = ?,
 			locked_until = ?, last_login_at = ?, last_login_ip = ?
 		WHERE id = ?`,
-		nullStr(user.Email), user.PasswordHash, boolToInt(user.MFAEnabled), nullStr(user.MFASecret),
+		nullStr(user.Email), boolToInt(user.MFAEnabled), nullStr(user.MFASecret),
 		string(backupCodes), user.BackupCodesUsed, user.FailedLoginAttempts,
 		nullTimeStr(user.LockedUntil), nullTimeStr(user.LastLoginAt), nullStr(user.LastLoginIP), user.ID)
 	return err
+}
+
+func (ss *SQLiteStorage) UpdatePassword(ctx context.Context, userID, hash string) error {
+	return ss.updateUserRow(ctx, `UPDATE signer_web_accounts SET password_hash = ? WHERE id = ?`, hash, userID)
+}
+
+func (ss *SQLiteStorage) UpdateLastLogin(ctx context.Context, userID string, at time.Time) error {
+	return ss.updateUserRow(ctx, `UPDATE signer_web_accounts SET last_login_at = ? WHERE id = ?`, formatTime(at), userID)
+}
+
+func (ss *SQLiteStorage) RecordSignOut(ctx context.Context, userID string) error {
+	return ss.updateUserRow(ctx, `UPDATE signer_web_accounts SET signed_out_at = ? WHERE id = ?`, formatTime(time.Now()), userID)
+}
+
+func (ss *SQLiteStorage) SignOuts(ctx context.Context, since time.Time) (map[string]time.Time, error) {
+	rows, err := ss.db.QueryContext(ctx, `SELECT id, signed_out_at FROM signer_web_accounts WHERE signed_out_at IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var id, at string
+		if err := rows.Scan(&id, &at); err != nil {
+			return nil, err
+		}
+		if t := parseTime(at); t.After(since) {
+			out[id] = t
+		}
+	}
+	return out, rows.Err()
+}
+
+func (ss *SQLiteStorage) updateUserRow(ctx context.Context, query string, args ...any) error {
+	result, err := ss.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	if rows, err := result.RowsAffected(); err != nil || rows > 0 {
+		return err
+	}
+	return ErrUserNotFound
 }
 
 func (ss *SQLiteStorage) DeleteUser(ctx context.Context, id string) error {
@@ -3142,6 +3185,11 @@ func (ss *SQLiteStorage) CapUnusedBunkerSecrets(ctx context.Context, maxAge time
 		n++
 	}
 	return n, nil
+}
+
+func (ss *SQLiteStorage) DeleteUnusedBunkerSecrets(ctx context.Context, keyPubkey string) error {
+	_, err := ss.db.ExecContext(ctx, `DELETE FROM signer_bunker_secrets WHERE key_pubkey = ? AND used_at IS NULL`, keyPubkey)
+	return err
 }
 
 func (ss *SQLiteStorage) CleanExpiredBunkerSecrets(ctx context.Context) error {

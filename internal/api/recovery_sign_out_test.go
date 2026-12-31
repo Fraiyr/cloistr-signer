@@ -1,10 +1,12 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -136,7 +138,8 @@ func TestRecovery_ThresholdKeyIsNoProof(t *testing.T) {
 	}
 }
 
-// After a recovery no app has access any more. Another account's apps stay.
+// After a recovery no app has access any more, nor a link to get it. Another
+// account's apps and links stay.
 func TestRecovery_RemovesAppAccess(t *testing.T) {
 	f := newRecoveryFixture(t)
 	keys, err := f.store.ListKeys(t.Context(), f.user.ID)
@@ -149,6 +152,12 @@ func TestRecovery_RemovesAppAccess(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, pk := range []string{keys[0].Pubkey, other} {
+		if err := f.store.CreateBunkerSecret(t.Context(), &storage.BunkerSecret{ID: pk, KeyPubkey: pk, Secret: "link-" + pk,
+			CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if w := recoverAccount(t, f, "a-brand-new-password"); w.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
 	}
@@ -157,5 +166,48 @@ func TestRecovery_RemovesAppAccess(t *testing.T) {
 	}
 	if p, err := f.store.ListPermissions(t.Context(), other); err != nil || len(p) != 1 {
 		t.Errorf("another account: %d grants, %v", len(p), err)
+	}
+	if _, err := f.store.ValidateBunkerSecret(t.Context(), keys[0].Pubkey, "link-"+keys[0].Pubkey); err == nil {
+		t.Error("a connect link made before the recovery still works")
+	}
+	if _, err := f.store.ValidateBunkerSecret(t.Context(), other, "link-"+other); err != nil {
+		t.Errorf("another account's connect link: %v", err)
+	}
+}
+
+// grantStore adds grants on keys that the memory store refuses (threshold keys);
+// Postgres allows them.
+type grantStore struct {
+	storage.Storage
+	grants map[string]string // key -> app
+}
+
+func (g grantStore) ListPermissions(_ context.Context, key string) ([]*storage.Permission, error) {
+	if app, ok := g.grants[key]; ok {
+		return []*storage.Permission{{KeyID: key, UserPubkey: app}}, nil
+	}
+	return nil, nil
+}
+
+func (g grantStore) DeletePermission(_ context.Context, key, _ string) error {
+	delete(g.grants, key)
+	return nil
+}
+
+// Threshold keys can have grants too. Those of other people stay.
+func TestDeleteAppAccess_ThresholdKeys(t *testing.T) {
+	own, other := strings.Repeat("a3", 32), strings.Repeat("a4", 32)
+	store := grantStore{storage.NewMemoryStorage(), map[string]string{own: "app", other: "app"}}
+	for pk, owner := range map[string]string{own: "u", other: "v"} {
+		if err := store.CreateFrostKey(t.Context(), &storage.FrostKey{ID: pk[:16], Name: owner, Pubkey: pk, OwnerID: owner}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := &Handler{storage: store}
+	if err := h.deleteAppAccess(t.Context(), "u", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, left := store.grants[own]; left || len(store.grants) != 1 {
+		t.Errorf("grants left: %v; want only the other person's", store.grants)
 	}
 }

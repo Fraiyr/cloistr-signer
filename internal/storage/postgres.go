@@ -335,6 +335,8 @@ func (ps *PostgresStorage) migrate() error {
 	ALTER TABLE signer_web_sessions ADD COLUMN IF NOT EXISTS vault_token TEXT;
 	ALTER TABLE signer_web_sessions ADD COLUMN IF NOT EXISTS vault_token_dead_at TIMESTAMPTZ;
 	ALTER TABLE signer_web_sessions ADD COLUMN IF NOT EXISTS vault_token_lease_end TIMESTAMPTZ;
+	-- When the user last signed out everywhere; every replica reads it.
+	ALTER TABLE signer_web_accounts ADD COLUMN IF NOT EXISTS signed_out_at TIMESTAMPTZ;
 
 	-- P4d: vault_token on NIP-46 sessions (populated at web-UI connect
 	-- time), required for FROST-key cosign dispatch. NULL for
@@ -1714,12 +1716,12 @@ func (ps *PostgresStorage) ListUsers(ctx context.Context) ([]*User, error) {
 func (ps *PostgresStorage) UpdateUser(ctx context.Context, user *User) error {
 	user.UpdatedAt = time.Now()
 	result, err := ps.db.ExecContext(ctx, `
-		UPDATE signer_web_accounts SET username = $1, email = $2, pubkey = $3, role = $4, password_hash = $5, mfa_secret = $6, mfa_enabled = $7,
-			backup_codes = $8, backup_codes_used = $9, failed_login_attempts = $10, locked_until = $11,
-			last_login_at = $12, last_login_ip = $13, updated_at = $14
-		WHERE id = $15`,
+		UPDATE signer_web_accounts SET username = $1, email = $2, pubkey = $3, role = $4, mfa_secret = $5, mfa_enabled = $6,
+			backup_codes = $7, backup_codes_used = $8, failed_login_attempts = $9, locked_until = $10,
+			last_login_at = $11, last_login_ip = $12, updated_at = $13
+		WHERE id = $14`,
 		user.Username, nullString(user.Email), nullString(user.Pubkey), user.Role,
-		user.PasswordHash, nullString(user.MFASecret),
+		nullString(user.MFASecret),
 		user.MFAEnabled, pq.Array(user.BackupCodes), user.BackupCodesUsed, user.FailedLoginAttempts,
 		user.LockedUntil, user.LastLoginAt, nullString(user.LastLoginIP), user.UpdatedAt, user.ID)
 	if err != nil {
@@ -1733,6 +1735,47 @@ func (ps *PostgresStorage) UpdateUser(ctx context.Context, user *User) error {
 		return ErrUserNotFound
 	}
 	return nil
+}
+
+func (ps *PostgresStorage) UpdatePassword(ctx context.Context, userID, hash string) error {
+	return ps.updateUserRow(ctx, `UPDATE signer_web_accounts SET password_hash = $1, updated_at = NOW() WHERE id = $2`, hash, userID)
+}
+
+func (ps *PostgresStorage) UpdateLastLogin(ctx context.Context, userID string, at time.Time) error {
+	return ps.updateUserRow(ctx, `UPDATE signer_web_accounts SET last_login_at = $1 WHERE id = $2`, at, userID)
+}
+
+func (ps *PostgresStorage) RecordSignOut(ctx context.Context, userID string) error {
+	return ps.updateUserRow(ctx, `UPDATE signer_web_accounts SET signed_out_at = $1 WHERE id = $2`, time.Now(), userID)
+}
+
+func (ps *PostgresStorage) SignOuts(ctx context.Context, since time.Time) (map[string]time.Time, error) {
+	rows, err := ps.db.QueryContext(ctx, `SELECT id, signed_out_at FROM signer_web_accounts WHERE signed_out_at > $1`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var id string
+		var at time.Time
+		if err := rows.Scan(&id, &at); err != nil {
+			return nil, err
+		}
+		out[id] = at
+	}
+	return out, rows.Err()
+}
+
+func (ps *PostgresStorage) updateUserRow(ctx context.Context, query string, args ...any) error {
+	result, err := ps.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	if rows, err := result.RowsAffected(); err != nil || rows > 0 {
+		return err
+	}
+	return ErrUserNotFound
 }
 
 func (ps *PostgresStorage) DeleteUser(ctx context.Context, id string) error {
@@ -2089,6 +2132,11 @@ func (ps *PostgresStorage) CapUnusedBunkerSecrets(ctx context.Context, maxAge ti
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+func (ps *PostgresStorage) DeleteUnusedBunkerSecrets(ctx context.Context, keyPubkey string) error {
+	_, err := ps.db.ExecContext(ctx, `DELETE FROM signer_bunker_secrets WHERE key_pubkey = $1 AND used_at IS NULL`, keyPubkey)
+	return err
 }
 
 func (ps *PostgresStorage) CleanExpiredBunkerSecrets(ctx context.Context) error {

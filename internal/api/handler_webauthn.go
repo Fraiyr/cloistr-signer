@@ -447,9 +447,7 @@ func (h *Handler) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Stamp last login time.
-	now := time.Now()
-	user.LastLoginAt = &now
-	_ = h.storage.UpdateUser(r.Context(), user)
+	_ = h.storage.UpdateLastLogin(r.Context(), user.ID, time.Now())
 
 	slog.Info("passkey login successful", "user_id", user.ID, "username", user.Username)
 

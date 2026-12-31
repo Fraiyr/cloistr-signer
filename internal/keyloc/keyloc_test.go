@@ -102,3 +102,26 @@ func TestForgetAllRemovesOnlyOwnRecords(t *testing.T) {
 		t.Errorf("ForgetAll on A removed B's record: %q,%v", addr, ok)
 	}
 }
+
+// Every replica sees the others, and forgets one that has gone quiet.
+func TestPeers(t *testing.T) {
+	mr := miniredis.RunT(t)
+	a, b := newTestRegistry(t, mr, "10.0.0.1:7778"), newTestRegistry(t, mr, "10.0.0.2:7778")
+	planted := newTestRegistry(t, mr, "8.8.8.8:7778")
+	ctx := context.Background()
+	for _, r := range []*Registry{a, b, planted} {
+		if err := r.announce(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := a.Peers(ctx); err != nil || len(got) != 1 || got[0] != "10.0.0.2:7778" {
+		t.Errorf("Peers = %v, %v, want only the other pod", got, err)
+	}
+	old := float64(time.Now().Add(-2 * recordTTL).UnixMilli())
+	if _, err := mr.ZAdd(podsKey, old, "10.0.0.2:7778"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.Peers(ctx); err != nil || len(got) != 0 {
+		t.Errorf("Peers = %v, %v, want none after the other went quiet", got, err)
+	}
+}

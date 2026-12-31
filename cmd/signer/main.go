@@ -284,6 +284,7 @@ func main() {
 	}
 	// The legacy web sign-in shares the API sign-in's attempt limits.
 	webHandler.SetAuthLimits(recoveryLimiter, authIPHasher)
+	webHandler.SetSignOut(apiHandler.EndSession)
 
 	// Create HTTP server
 	mux := http.NewServeMux()
@@ -495,6 +496,7 @@ func main() {
 	var forwardServer *http.Server
 	var keyLocations *keyloc.Registry
 	stopKeyLocationRefresh := func() {}
+	go apiHandler.RunSignOutSweep(ctx)
 	if cfg.ForwardSecret != "" && cfg.CacheURL != "" {
 		self, err := keyloc.SelfAddr(cfg.PodIP, cfg.ForwardPort)
 		if err != nil {
@@ -523,6 +525,9 @@ func main() {
 		}
 	} else {
 		slog.Info("cross-replica forwarding disabled (needs SIGNER_FORWARD_SECRET and CACHE_URL)")
+	}
+	if forwardServer == nil {
+		slog.Warn("run one replica only: without forwarding, a second one does not get requests for the keys it holds, and hears of a sign-out only after up to 20 seconds")
 	}
 
 	// Wait for shutdown signal
