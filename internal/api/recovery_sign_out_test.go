@@ -1,11 +1,14 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/nbd-wtf/go-nostr"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
@@ -97,3 +100,62 @@ func TestRecovery_ReportsWhenSessionsRemain(t *testing.T) {
 }
 
 const nostrTestKey = "1111111111111111111111111111111111111111111111111111111111111111"
+
+// Only an event made for a recovery counts as its proof.
+func TestRecovery_ProofNeedsItsMark(t *testing.T) {
+	f := newRecoveryFixture(t)
+	for _, tags := range []nostr.Tags{nil, {{"cloistr-confirm", "another-action"}}, {{"cloistr-confirm"}}, {{"action", "recover-account"}}} {
+		challenge := f.requestChallenge(t, "alice")
+		ev := nostr.Event{Kind: recoveryAuthKind, CreatedAt: nostr.Now(), Tags: append(nostr.Tags{{"challenge", challenge}}, tags...)}
+		if err := ev.Sign(f.priv); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(ev)
+		w := f.post(t, "/api/v1/recovery/complete", recoveryCompleteRequest{Challenge: challenge, SignedEvent: string(raw), NewPassword: "a-brand-new-password"})
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("tags %v: status %d, want 401", tags, w.Code)
+		}
+	}
+	if u, _ := f.store.GetUser(t.Context(), f.user.ID); auth.VerifyPassword("a-brand-new-password", u.PasswordHash) {
+		t.Error("the password was changed")
+	}
+}
+
+// A threshold key is no proof, marked or not; somebody else's share under the
+// same pubkey changes nothing.
+func TestRecovery_ThresholdKeyIsNoProof(t *testing.T) {
+	for owner, want := range map[string]int{"user-1": http.StatusUnauthorized, "someone-else": http.StatusOK} {
+		f := newRecoveryFixture(t)
+		pk, _ := nostr.GetPublicKey(f.priv)
+		if err := f.store.CreateFrostKey(t.Context(), &storage.FrostKey{ID: "fk", Name: "fk", Pubkey: pk, OwnerID: owner}); err != nil {
+			t.Fatal(err)
+		}
+		if w := recoverAccount(t, f, "a-brand-new-password"); w.Code != want {
+			t.Errorf("owner %s: status %d, want %d: %s", owner, w.Code, want, w.Body)
+		}
+	}
+}
+
+// After a recovery no app has access any more. Another account's apps stay.
+func TestRecovery_RemovesAppAccess(t *testing.T) {
+	f := newRecoveryFixture(t)
+	keys, err := f.store.ListKeys(t.Context(), f.user.ID)
+	if err != nil || len(keys) == 0 {
+		t.Fatalf("setup: %d keys, %v", len(keys), err)
+	}
+	other := addVaultKey(t, f.store, "someone-else")
+	for _, pk := range []string{keys[0].Pubkey, other} {
+		if err := f.store.SetPermission(t.Context(), &storage.Permission{KeyID: pk, UserPubkey: "app", Methods: []string{"*"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if w := recoverAccount(t, f, "a-brand-new-password"); w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	if p, err := f.store.ListPermissions(t.Context(), keys[0].Pubkey); err != nil || len(p) != 0 {
+		t.Errorf("%d grants left, %v", len(p), err)
+	}
+	if p, err := f.store.ListPermissions(t.Context(), other); err != nil || len(p) != 1 {
+		t.Errorf("another account: %d grants, %v", len(p), err)
+	}
+}
