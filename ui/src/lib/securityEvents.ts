@@ -24,26 +24,3 @@ export function eventText(e: SecurityEvent): string {
   if (e.type === 'account_recovery' && !e.ok) return 'Somebody tried to recover your account and was refused';
   return (WORDS[e.type] ?? e.type) + (e.ok ? '' : ' (refused)');
 }
-
-export interface EventRow {
-  text: string;
-  refused: boolean;
-  at: string;
-  count: number;
-}
-
-/** Newest first, as they come; the same thing several times in a row on one day is
- * one row with a count. */
-export function eventRows(events: SecurityEvent[]): EventRow[] {
-  const out: EventRow[] = [];
-  for (const e of events) {
-    const last = out[out.length - 1];
-    const text = eventText(e);
-    if (last && last.text === text && new Date(last.at).toDateString() === new Date(e.at).toDateString()) {
-      last.count += 1;
-      continue;
-    }
-    out.push({ text, refused: !e.ok, at: e.at, count: 1 });
-  }
-  return out;
-}

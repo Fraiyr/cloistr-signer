@@ -1121,8 +1121,7 @@ func (s *Signer) redeemBunkerSecret(ctx context.Context, targetPubkey, clientPub
 	}
 	if err := s.storage.SetPermission(ctx, fullPerm); err != nil {
 		slog.Error("failed to save permission from bunker secret", "error", err)
-	}
-	if key, err := s.storage.GetKeyByPubkey(ctx, targetPubkey); err == nil && key.OwnerID != "" {
+	} else if key, err := s.storage.GetKeyByPubkey(ctx, targetPubkey); err == nil && key.OwnerID != "" {
 		if err := s.storage.RecordSecurityEvent(ctx, key.OwnerID, storage.SecurityAppConnected, true); err != nil {
 			slog.Error("security event not recorded", "user_id", key.OwnerID, "error", err)
 		}

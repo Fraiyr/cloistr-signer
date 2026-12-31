@@ -1937,6 +1937,9 @@ func (h *Handler) handleApproveRequest(w http.ResponseWriter, r *http.Request, r
 			h.setPermissionFailed(w, perm.KeyID, perm.UserPubkey, err)
 			return
 		}
+		if key, err := h.storage.GetKeyByPubkey(r.Context(), perm.KeyID); err == nil && key.OwnerID != "" {
+			h.noteSecurityEvent(r.Context(), key.OwnerID, storage.SecurityAppConnected, true)
+		}
 	}
 
 	// Delete the pending request

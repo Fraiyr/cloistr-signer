@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -10,10 +9,14 @@ import (
 
 // SecurityEvent is one thing that happened to an account's safety, kept for its
 // owner to see. It says what and when, and no more: no address, no app, no key.
+//
+// The same thing on one day (UTC) is listed once, with how often it happened, so
+// that nobody inside can push an event out of sight by repeating another.
 type SecurityEvent struct {
-	Type string    `json:"type"`
-	OK   bool      `json:"ok"` // false: it was tried and refused
-	At   time.Time `json:"at"`
+	Type  string    `json:"type"`
+	OK    bool      `json:"ok"` // false: it was tried and refused
+	At    time.Time `json:"at"` // the last time that day
+	Count int       `json:"count"`
 }
 
 const (
@@ -58,14 +61,26 @@ func (m *MemoryStorage) RecordSecurityEvent(_ context.Context, userID, typ strin
 func (m *MemoryStorage) ListSecurityEvents(_ context.Context, userID string, limit int) ([]SecurityEvent, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	out := []SecurityEvent{}
-	for _, e := range slices.Backward(m.securityEvents) {
-		if e.userID == userID && len(out) < limit && time.Since(e.At) < SecurityEventsKept {
-			out = append(out, e.SecurityEvent)
-		}
+	type day struct {
+		date, typ string
+		ok        bool
 	}
-	slices.SortStableFunc(out, func(a, b SecurityEvent) int { return cmp.Compare(b.At.UnixNano(), a.At.UnixNano()) })
-	return out, nil
+	at := map[day]int{}
+	out := []SecurityEvent{}
+	for _, e := range slices.Backward(m.securityEvents) { // newest first
+		if e.userID != userID || time.Since(e.At) >= SecurityEventsKept {
+			continue
+		}
+		d := day{e.At.UTC().Format(time.DateOnly), e.Type, e.OK}
+		if i, seen := at[d]; seen {
+			out[i].Count++
+			continue
+		}
+		at[d] = len(out)
+		e.Count = 1
+		out = append(out, e.SecurityEvent)
+	}
+	return out[:min(limit, len(out))], nil
 }
 
 func (m *MemoryStorage) DeleteSecurityEventsBefore(_ context.Context, t time.Time) (int64, error) {
@@ -85,9 +100,11 @@ func (q sqlSeals) recordSecurityEvent(ctx context.Context, userID, typ string, o
 	return err
 }
 
-func (q sqlSeals) listSecurityEvents(ctx context.Context, userID string, limit int) ([]SecurityEvent, error) {
+// day is the SQL for the UTC date of an event.
+func (q sqlSeals) listSecurityEvents(ctx context.Context, day, userID string, limit int) ([]SecurityEvent, error) {
 	rows, err := q.db.QueryContext(ctx, fmt.Sprintf(
-		`SELECT type, ok, at FROM signer_security_events WHERE user_id = %s AND at > %s ORDER BY at DESC, id DESC LIMIT %s`, q.ph(1), q.ph(2), q.ph(3)),
+		`SELECT type, ok, MAX(at), COUNT(*) FROM signer_security_events WHERE user_id = %s AND at > %s
+		 GROUP BY `+day+`, type, ok ORDER BY MAX(at) DESC, MAX(id) DESC LIMIT %s`, q.ph(1), q.ph(2), q.ph(3)),
 		userID, q.fmtT(time.Now().Add(-SecurityEventsKept)), limit)
 	if err != nil {
 		return nil, err
@@ -97,7 +114,7 @@ func (q sqlSeals) listSecurityEvents(ctx context.Context, userID string, limit i
 	for rows.Next() {
 		var e SecurityEvent
 		var at any
-		if err := rows.Scan(&e.Type, &e.OK, &at); err != nil {
+		if err := rows.Scan(&e.Type, &e.OK, &at, &e.Count); err != nil {
 			return nil, err
 		}
 		if e.At, err = q.scanT(at); err != nil {
@@ -120,7 +137,7 @@ func (ps *PostgresStorage) RecordSecurityEvent(ctx context.Context, userID, typ 
 	return ps.seals().recordSecurityEvent(ctx, userID, typ, ok)
 }
 func (ps *PostgresStorage) ListSecurityEvents(ctx context.Context, userID string, limit int) ([]SecurityEvent, error) {
-	return ps.seals().listSecurityEvents(ctx, userID, limit)
+	return ps.seals().listSecurityEvents(ctx, `(at AT TIME ZONE 'UTC')::date`, userID, limit)
 }
 func (ps *PostgresStorage) DeleteSecurityEventsBefore(ctx context.Context, t time.Time) (int64, error) {
 	return ps.seals().deleteSecurityEventsBefore(ctx, t)
@@ -130,7 +147,7 @@ func (ss *SQLiteStorage) RecordSecurityEvent(ctx context.Context, userID, typ st
 	return ss.seals().recordSecurityEvent(ctx, userID, typ, ok)
 }
 func (ss *SQLiteStorage) ListSecurityEvents(ctx context.Context, userID string, limit int) ([]SecurityEvent, error) {
-	return ss.seals().listSecurityEvents(ctx, userID, limit)
+	return ss.seals().listSecurityEvents(ctx, `substr(at, 1, 10)`, userID, limit)
 }
 func (ss *SQLiteStorage) DeleteSecurityEventsBefore(ctx context.Context, t time.Time) (int64, error) {
 	return ss.seals().deleteSecurityEventsBefore(ctx, t)
