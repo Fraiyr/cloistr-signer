@@ -4826,13 +4826,13 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) approveNostrConnect(r *http.Request, key *storage.Key, sessionID, clientPubkey, relay, secret, appName, appURL, appImage string) error {
 	ctx := r.Context()
 	perm := &storage.Permission{
-		KeyID:        key.Pubkey,
-		UserPubkey:   clientPubkey,
-		Methods:      []string{"connect", "sign_event", "get_public_key", "nip44_encrypt", "nip44_decrypt", "cloistr_ecdh_tag"},
-		AppName:      appName,
-		AppURL:       appURL,
-		AppImage:     appImage,
-		SessionID:    sessionID,
+		KeyID:      key.Pubkey,
+		UserPubkey: clientPubkey,
+		Methods:    []string{"connect", "sign_event", "get_public_key", "nip44_encrypt", "nip44_decrypt", "cloistr_ecdh_tag"},
+		AppName:    appName,
+		AppURL:     appURL,
+		AppImage:   appImage,
+		SessionID:  sessionID,
 	}
 	// Only a page that connected itself is known by the address of the request. An
 	// app approved in the form is a stranger's: the address is that of the form.
@@ -4847,7 +4847,8 @@ func (h *Handler) approveNostrConnect(r *http.Request, key *storage.Key, session
 }
 
 // approvedFrom returns the host of the page that made the request, if it is one of
-// ours. The browser sets the Origin header, a page cannot forge it.
+// ours. A page cannot forge the Origin header, but a program that holds the sign-in
+// can: it is a hint for the person where the connection was made, never proof.
 func (h *Handler) approvedFrom(r *http.Request) string {
 	u, err := url.Parse(r.Header.Get("Origin"))
 	if err != nil || u.Scheme != "https" || !isAllowedOrigin(u.Scheme+"://"+u.Host, h.config) {

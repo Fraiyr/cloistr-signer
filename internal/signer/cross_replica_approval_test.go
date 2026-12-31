@@ -2,6 +2,7 @@ package signer
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,6 +69,25 @@ func TestWaitForAuthorization_CrossReplicaApproval(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("waitForAuthorization did not return within 10 seconds (DB poll fallback not working)")
+	}
+}
+
+// A grant whose sign-in has ended does not answer a request that waits.
+func TestWaitForAuthorization_PollIgnoresEndedSignIn(t *testing.T) {
+	store := storage.NewMemoryStorage()
+	s := New(&config.Config{}, store, nil, nil, nil, nil, nil)
+	key, client := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	if err := store.CreateKey(t.Context(), &storage.Key{ID: "k", Name: "k", Pubkey: key, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetPermission(t.Context(), &storage.Permission{KeyID: key, UserPubkey: client, Methods: []string{"*"}, SessionID: "gone"}); err != nil {
+		t.Fatal(err)
+	}
+	ok, _, err := s.waitForAuthorization(t.Context(), &pendingRequestContext{
+		targetPubkey: key, clientPubkey: client, request: &NIP46Request{ID: "r", Method: "sign_event"},
+	}, 2500*time.Millisecond)
+	if ok || err == nil {
+		t.Fatalf("approved %v, err %v: the grant of an ended sign-in answered", ok, err)
 	}
 }
 
