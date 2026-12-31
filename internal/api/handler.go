@@ -30,6 +30,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nip05"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/relayaddr"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
@@ -4737,11 +4738,15 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 	// Approving a nostrconnect:// URI grants an app signing authority over a
 	// key, so the caller must be authenticated (Bearer token or auth_token
 	// cookie) and — verified after the key is loaded — must own that key.
+	ctx, timer := logintime.StartConnect(r.Context())
+	defer timer.Finish()
+	r = r.WithContext(ctx)
 	claims, err := h.validateAuthHeader(r)
 	if err != nil {
 		h.errorResponse(w, http.StatusUnauthorized, "invalid or missing token")
 		return
 	}
+	logintime.Step(ctx, "auth")
 
 	var req NostrConnectRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -4845,6 +4850,7 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 
 	// Load the signing key on-demand if it isn't already in the runtime map, so
 	// SendNostrConnectResponse can sign + publish the ack (else the client times out).
+	logintime.Step(ctx, "key_read")
 	h.ensureNostrConnectKeyLoaded(r.Context(), claims.SessionID, claims.UserID, key)
 
 	// The user approved explicitly in this form, so the holder records consent
@@ -4853,16 +4859,12 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 	if !h.keyHereOrAnswered(w, r, claims, key, clientPubkey, fwdBody) {
 		return
 	}
+	logintime.Step(ctx, "key_unlock")
 
 	// The user approved explicitly in this form: record consent exactly as the
 	// forwarded path (and /nostrconnect/session) does, so later silent
 	// re-approval does not depend on which replica took the form.
-	if err := h.storage.RecordAppConsent(r.Context(), claims.UserID, clientPubkey, appName); err != nil {
-		slog.Warn("failed to record app consent", "error", err)
-		// Non-fatal: approve anyway so the user is not blocked.
-	}
-
-	if err := h.approveNostrConnect(r, key, "", clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
+	if err := h.approveNostrConnect(r, key, true, "", clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
 		h.setPermissionFailed(w, key.Pubkey, clientPubkey, err)
 		return
 	}
@@ -4886,7 +4888,12 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 // approveNostrConnect stores permission and sends the NIP-46 connect response.
 // It is the shared approval path used by both the manual nostrconnect handler
 // and the SSO auto-approval handler (handleNostrConnectSession).
-func (h *Handler) approveNostrConnect(r *http.Request, key *storage.Key, sessionID, clientPubkey, relay, secret, appName, appURL, appImage string) error {
+//
+// recordConsent also notes the owner's consent for the client. Both writes wait for
+// the database's disk, so they run side by side, and the app hears that it is
+// connected as soon as the grant is there. A consent that could not be noted does
+// not stop the connection: it is only asked for again.
+func (h *Handler) approveNostrConnect(r *http.Request, key *storage.Key, recordConsent bool, sessionID, clientPubkey, relay, secret, appName, appURL, appImage string) error {
 	ctx := r.Context()
 	perm := &storage.Permission{
 		KeyID:      key.Pubkey,
@@ -4902,10 +4909,29 @@ func (h *Handler) approveNostrConnect(r *http.Request, key *storage.Key, session
 	if sessionID != "" {
 		perm.ApprovedFrom = h.approvedFrom(r)
 	}
-	if err := h.storage.SetPermission(ctx, perm); err != nil {
+	noted := make(chan struct{})
+	go func() {
+		defer close(noted)
+		defer safe.Recover("recording an app consent")
+		if !recordConsent {
+			return
+		}
+		if err := h.storage.RecordAppConsent(ctx, key.OwnerID, clientPubkey, appName); err != nil {
+			slog.Warn("failed to record app consent", "error", err)
+		}
+	}()
+	defer func() {
+		<-noted
+		logintime.Step(ctx, "consent_write_rest")
+	}()
+	err := h.storage.SetPermission(ctx, perm)
+	logintime.Step(ctx, "grant_write")
+	if err != nil {
 		return err
 	}
 	h.signer.SendNostrConnectResponse(ctx, key.Pubkey, clientPubkey, relay, secret)
+	logintime.Step(ctx, "ack")
+	logintime.Succeed(ctx)
 	return nil
 }
 
@@ -5000,11 +5026,15 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	ctx, timer := logintime.StartConnect(r.Context())
+	defer timer.Finish()
+	r = r.WithContext(ctx)
 	claims, err := h.validateAuthHeader(r)
 	if err != nil {
 		h.errorResponse(w, http.StatusUnauthorized, "invalid or missing token")
 		return
 	}
+	logintime.Step(ctx, "auth")
 
 	// Kept as bytes: if another replica holds the key, this exact body is
 	// forwarded to it (see forward.go).
@@ -5106,11 +5136,13 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 
 	// Load the signing key on-demand (cookie-SSO / post-restart have no password
 	// login to have loaded it), so the approval below can actually sign+publish.
+	logintime.Step(ctx, "key_read")
 	h.ensureNostrConnectKeyLoaded(r.Context(), claims.SessionID, claims.UserID, key)
 
 	if !h.keyHereOrAnswered(w, r, claims, key, clientPubkey, rawBody) {
 		return
 	}
+	logintime.Step(ctx, "key_unlock")
 
 	// This is how our own pages connect themselves: such a grant ends with the
 	// sign-in that made it. One approved in the connect form, and forwarded here
@@ -5128,10 +5160,12 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		hasConsent = false
 	}
 
+	logintime.Step(ctx, "consent_read")
+
 	switch {
 	case hasConsent:
 		// Silent re-auth: prior consent exists, approve immediately.
-		if err := h.approveNostrConnect(r, key, session, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
+		if err := h.approveNostrConnect(r, key, false, session, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
 			h.setPermissionFailed(w, key.Pubkey, clientPubkey, err)
 			return
 		}
@@ -5147,11 +5181,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 
 	case req.Consent:
 		// First-time approval: user explicitly consented in the request.
-		if err := h.storage.RecordAppConsent(r.Context(), claims.UserID, clientPubkey, appName); err != nil {
-			slog.Warn("failed to record app consent", "error", err)
-			// Non-fatal: approve anyway so the user is not blocked.
-		}
-		if err := h.approveNostrConnect(r, key, session, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
+		if err := h.approveNostrConnect(r, key, true, session, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
 			h.setPermissionFailed(w, key.Pubkey, clientPubkey, err)
 			return
 		}
@@ -5183,11 +5213,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		// (zero friction for normies) and record consent so the app is listed
 		// and revocable in Connected Apps. Users who want friction set
 		// RequireApproval on their key (handled by the case above).
-		if err := h.storage.RecordAppConsent(r.Context(), claims.UserID, clientPubkey, appName); err != nil {
-			slog.Warn("failed to record app consent", "error", err)
-			// Non-fatal: approve anyway so the user is not blocked.
-		}
-		if err := h.approveNostrConnect(r, key, session, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
+		if err := h.approveNostrConnect(r, key, true, session, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
 			h.setPermissionFailed(w, key.Pubkey, clientPubkey, err)
 			return
 		}

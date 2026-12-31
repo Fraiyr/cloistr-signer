@@ -1,4 +1,5 @@
-// Package logintime times a sign-in request step by step and writes one log
+// Package logintime times a sign-in, or the connecting of an app after it, step
+// by step and writes one log
 // line when it ends, so a slow sign-in says where its time went.
 //
 // Added after a single 5.4 s first sign-in on staging (2026-12-02) that could
@@ -10,6 +11,7 @@
 package logintime
 
 import (
+	"context"
 	"log/slog"
 	"time"
 )
@@ -28,6 +30,8 @@ type step struct {
 // Timer records the steps of one sign-in. Not safe for concurrent use: one
 // handler invocation owns it.
 type Timer struct {
+	okMsg, failMsg, slowMsg string
+
 	now       func() time.Time
 	logger    *slog.Logger
 	threshold time.Duration
@@ -46,9 +50,33 @@ func Start() *Timer {
 	return newTimer(time.Now, slog.Default(), SlowThreshold)
 }
 
+type ctxKey struct{}
+
+// StartConnect times one request that connects an app. The steps lie in several
+// functions, so the timer travels in the context, see Step and Succeed.
+func StartConnect(ctx context.Context) (context.Context, *Timer) {
+	t := Start()
+	t.okMsg, t.failMsg, t.slowMsg = "app connected", "app not connected", "slow connect"
+	return context.WithValue(ctx, ctxKey{}, t), t
+}
+
+// Step records a step of the timer in ctx, if there is one.
+func Step(ctx context.Context, name string) {
+	if t, ok := ctx.Value(ctxKey{}).(*Timer); ok {
+		t.Step(name)
+	}
+}
+
+// Succeed marks the timer in ctx, if there is one, as successful.
+func Succeed(ctx context.Context) {
+	if t, ok := ctx.Value(ctxKey{}).(*Timer); ok {
+		t.Succeed()
+	}
+}
+
 func newTimer(now func() time.Time, logger *slog.Logger, threshold time.Duration) *Timer {
 	t := now()
-	return &Timer{now: now, logger: logger, threshold: threshold, start: t, last: t, outcome: "incomplete"}
+	return &Timer{okMsg: "user logged in", failMsg: "login rejected", slowMsg: "slow login", now: now, logger: logger, threshold: threshold, start: t, last: t, outcome: "incomplete"}
 }
 
 // Step records the time since the previous Step (or Start) under name.
@@ -83,9 +111,9 @@ func (t *Timer) Finish() {
 	ms := total.Milliseconds()
 
 	if t.success {
-		t.logger.Info("user logged in", append(append([]any{}, t.attrs...), "duration_ms", ms)...)
+		t.logger.Info(t.okMsg, append(append([]any{}, t.attrs...), "duration_ms", ms)...)
 	} else {
-		t.logger.Info("login rejected", "outcome", t.outcome, "duration_ms", ms)
+		t.logger.Info(t.failMsg, "outcome", t.outcome, "duration_ms", ms)
 	}
 
 	if total <= t.threshold {
@@ -96,5 +124,5 @@ func (t *Timer) Finish() {
 		attrs = append(attrs, s.name+"_ms", s.d.Milliseconds())
 	}
 	attrs = append(attrs, "rest_ms", end.Sub(t.last).Milliseconds())
-	t.logger.Warn("slow login", attrs...)
+	t.logger.Warn(t.slowMsg, attrs...)
 }
