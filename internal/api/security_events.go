@@ -43,7 +43,7 @@ func (h *Handler) handleSecurityEvents(w http.ResponseWriter, r *http.Request) {
 		h.errorResponse(w, http.StatusUnauthorized, "invalid or missing token")
 		return
 	}
-	events, err := h.storage.ListSecurityEvents(r.Context(), claims.UserID, 100)
+	events, err := h.storage.ListSecurityEvents(r.Context(), claims.UserID, 500)
 	if err != nil {
 		slog.Error("list security events", "user_id", claims.UserID, "error", err)
 		h.errorResponse(w, http.StatusInternalServerError, "could not read your security events")

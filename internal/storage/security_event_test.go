@@ -52,6 +52,14 @@ func TestSecurityEvents(t *testing.T) {
 			if d := got[0].At.Sub(start); d < -time.Second || d > time.Minute {
 				t.Errorf("recorded at %v, now is %v", got[0].At, start)
 			}
+			// However often one thing is done, it cannot push another out of sight.
+			for range 5 {
+				note("se1", SecurityRecoveryOff, true)
+				note("se1", SecurityRecoveryOn, true)
+			}
+			if got := list("se1", 4); len(got) != 4 || got[0].Type != SecurityRecoveryOn || got[0].Count != 5 || got[2].Type != SecurityPasswordChanged || got[2].Count != 1 {
+				t.Errorf("after many of one kind: %+v", got)
+			}
 			if len(list("se1", 1)) != 1 {
 				t.Error("the limit does not hold")
 			}

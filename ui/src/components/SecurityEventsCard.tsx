@@ -1,13 +1,13 @@
 import { useQuery } from '@tanstack/react-query';
 import apiClient from '../api/client';
-import { eventRows } from '../lib/securityEvents';
+import { eventText } from '../lib/securityEvents';
 
 export function SecurityEventsCard() {
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['security-events'],
     queryFn: () => apiClient.listSecurityEvents(),
   });
-  const rows = eventRows(data?.events ?? []);
+  const events = data?.events ?? [];
 
   return (
     <div className="card">
@@ -30,18 +30,18 @@ export function SecurityEventsCard() {
             your password and sign out everywhere. We keep what and when for {data.kept_days} days, not from where and
             not which app.
           </p>
-          {rows.length === 0 ? (
+          {events.length === 0 ? (
             <p>Nothing in the last {data.kept_days} days.</p>
           ) : (
             <ul style={{ listStyle: 'none', padding: 0, margin: 0, maxHeight: '320px', overflowY: 'auto' }}>
-              {rows.map((row) => (
-                <li key={`${row.at}${row.text}`} style={{ padding: '8px 0', borderTop: '1px solid var(--signer-border)' }}>
-                  <div style={row.refused ? { color: 'var(--signer-danger)', fontWeight: 600 } : undefined}>
-                    {row.text}
-                    {row.count > 1 && ` (${row.count} times)`}
+              {events.map((e) => (
+                <li key={`${e.at}${e.type}${e.ok}`} style={{ padding: '8px 0', borderTop: '1px solid var(--signer-border)' }}>
+                  <div style={!e.ok ? { color: 'var(--signer-danger)', fontWeight: 600 } : undefined}>
+                    {eventText(e)}
+                    {e.count > 1 && ` (${e.count} times that day)`}
                   </div>
                   <div style={{ fontSize: '12px', color: 'var(--signer-text-muted)' }}>
-                    {new Date(row.at).toLocaleString()}
+                    {new Date(e.at).toLocaleString()}
                   </div>
                 </li>
               ))}

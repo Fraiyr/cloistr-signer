@@ -1179,7 +1179,16 @@ func (h *Handler) handleAPIApprove(w http.ResponseWriter, r *http.Request) {
 			Methods:      []string{pendingReq.Method, "connect"},
 			AllowedKinds: req.AllowedKinds,
 		}
-		h.storage.SetPermission(r.Context(), perm)
+		if err := h.storage.SetPermission(r.Context(), perm); err != nil {
+			slog.Error("request approved, but the grant was not stored", "id", req.RequestID, "error", err)
+			h.jsonError(w, http.StatusInternalServerError, "The approval could not be saved, please try again")
+			return
+		}
+		if key, err := h.storage.GetKeyByPubkey(r.Context(), perm.KeyID); err == nil && key.OwnerID != "" {
+			if err := h.storage.RecordSecurityEvent(r.Context(), key.OwnerID, storage.SecurityAppConnected, true); err != nil {
+				slog.Error("security event not recorded", "user_id", key.OwnerID, "error", err)
+			}
+		}
 
 		if len(req.AllowedKinds) > 0 {
 			slog.Info("request approved via web with kind restriction",
