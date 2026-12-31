@@ -230,7 +230,7 @@ func (h *Handler) populateVaultTokenAsync(sessionID, userID, username, password 
 	// If the session was deleted (user logged out mid-goroutine) or expired,
 	// UpdateUserSessionVaultToken returns ErrSessionNotFound — non-fatal.
 	if err := h.storage.UpdateUserSessionVaultToken(ctx, sessionID, vaultToken); err != nil {
-		slog.Warn("async vault token persist failed", "error", err, "session_id", sessionID)
+		slog.Warn("async vault token persist failed", "error", err, "session_id", shorten.To(sessionID, 8))
 		return
 	}
 
@@ -2756,19 +2756,19 @@ func (h *Handler) EndSession(ctx context.Context, userID, sessionID string) erro
 		return nil
 	}
 	if err != nil {
-		slog.Error("session logout: read session", "user_id", userID, "session_id", sessionID, "error", err)
+		slog.Error("session logout: read session", "user_id", userID, "session_id", shorten.To(sessionID, 8), "error", err)
 		return err
 	}
 	// The session first: a slow Vault must not keep it alive.
 	if err := h.storage.DeleteUserSession(ctx, sess.ID); err != nil {
-		slog.Error("session logout: delete session", "user_id", userID, "session_id", sess.ID, "error", err)
+		slog.Error("session logout: delete session", "user_id", userID, "session_id", shorten.To(sess.ID, 8), "error", err)
 		return err
 	}
 	if _, err := h.storage.DeleteSessionSealsBySession(ctx, sess.ID); err != nil {
-		slog.Error("session logout: delete seals", "session_id", sess.ID, "error", err)
+		slog.Error("session logout: delete seals", "session_id", shorten.To(sess.ID, 8), "error", err)
 	}
 	h.revokeVaultTokens(ctx, []*storage.UserSession{sess})
-	slog.Info("signed out of one session", "user_id", userID, "session_id", sess.ID)
+	slog.Info("signed out of one session", "user_id", userID, "session_id", shorten.To(sess.ID, 8))
 	if !h.hasLiveSession(ctx, userID) {
 		h.revokeUserSeals(ctx, userID, "last session signed out")
 		_ = h.unloadUserKeysEverywhere(ctx, userID) // logged there; the session itself is gone
@@ -2890,7 +2890,7 @@ func (h *Handler) handleUserMe(w http.ResponseWriter, r *http.Request) {
 	}
 	// Every Cloistr app calls this with the shared cookie, so it is where an
 	// "until I sign out" session is renewed (and its cookie re-issued).
-	if tok, exp, ok := h.slideSession(r.Context(), claims, false); ok {
+	if tok, exp, err := h.slideSession(r.Context(), claims, false); err == nil {
 		h.renewAuthCookie(w, r, claims, tok, exp)
 	}
 
@@ -3482,12 +3482,12 @@ func (h *Handler) ensureSessionLive(ctx context.Context, claims *auth.JWTClaims)
 	}
 	if errors.Is(err, storage.ErrSessionNotFound) {
 		slog.Debug("rejecting token for revoked session",
-			"session_id", claims.SessionID, "user_id", claims.UserID)
+			"session_id", shorten.To(claims.SessionID, 8), "user_id", claims.UserID)
 		return auth.ErrInvalidToken
 	}
 
 	slog.Warn("session liveness check failed; allowing request",
-		"error", err, "session_id", claims.SessionID)
+		"error", err, "session_id", shorten.To(claims.SessionID, 8))
 	return nil
 }
 
@@ -3503,7 +3503,7 @@ func (h *Handler) getSessionVaultToken(ctx context.Context, claims *auth.JWTClai
 
 	session, err := h.storage.GetUserSession(ctx, claims.SessionID)
 	if err != nil {
-		slog.Debug("failed to get session for vault token", "error", err, "session_id", claims.SessionID)
+		slog.Debug("failed to get session for vault token", "error", err, "session_id", shorten.To(claims.SessionID, 8))
 		return ""
 	}
 
@@ -4019,6 +4019,13 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 			// Several live sessions can carry the same token; renew each distinct
 			// one once rather than per session.
 			seen := make(map[string]bool, len(sessions))
+			userExpired := 0
+			defer func() {
+				if userExpired > 0 {
+					slog.Info("sign-ins whose vault token has expired; each needs a new sign-in to open vault keys",
+						"user_id", user.ID, "count", userExpired)
+				}
+			}()
 			for _, sess := range sessions {
 				if sess.VaultToken == "" || seen[sess.VaultToken] {
 					continue
@@ -4035,11 +4042,10 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 					if isVaultForbidden(err) {
 						atomic.AddInt32(&expired, 1)
 						h.noteVaultRefusal(ctx, sess, sessions, &refusedEarly)
-						slog.Warn("user vault token has expired and cannot be renewed; user must log in again to restore signing",
-							"user_id", user.ID, "session_id", sess.ID)
+						userExpired++
 					} else {
 						atomic.AddInt32(&failed, 1)
-						slog.Warn("user vault token renewal failed", "user_id", user.ID, "session_id", sess.ID, "error", err)
+						slog.Warn("user vault token renewal failed", "user_id", user.ID, "session_id", shorten.To(sess.ID, 8), "error", err)
 					}
 					continue
 				}
@@ -4051,7 +4057,7 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 					left = time.Duration(lease) * time.Second
 				}
 				h.recordVaultLeaseEnd(ctx, sess.VaultToken, sessions, time.Now().Add(left))
-				slog.Debug("user vault token renewed", "user_id", user.ID, "session_id", sess.ID, "lease_seconds", lease)
+				slog.Debug("user vault token renewed", "user_id", user.ID, "session_id", shorten.To(sess.ID, 8), "lease_seconds", lease)
 			}
 		}()
 	}
@@ -4099,7 +4105,7 @@ func (h *Handler) noteVaultRefusal(ctx context.Context, sess *storage.UserSessio
 				continue
 			}
 			if err := h.storage.MarkUserSessionVaultDead(ctx, other.ID, other.VaultToken); err != nil {
-				slog.Warn("failed to mark session's vault token dead", "user_id", other.UserID, "session_id", other.ID, "error", err)
+				slog.Warn("failed to mark session's vault token dead", "user_id", other.UserID, "session_id", shorten.To(other.ID, 8), "error", err)
 			}
 		}
 	default:
@@ -4114,7 +4120,7 @@ func (h *Handler) recordVaultLeaseEnd(ctx context.Context, token string, session
 			continue
 		}
 		if err := h.storage.SetUserSessionVaultLeaseEnd(ctx, s.ID, token, end); err != nil {
-			slog.Warn("failed to record vault token lease end", "user_id", s.UserID, "session_id", s.ID, "error", err)
+			slog.Warn("failed to record vault token lease end", "user_id", s.UserID, "session_id", shorten.To(s.ID, 8), "error", err)
 		}
 	}
 }

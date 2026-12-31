@@ -16,6 +16,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -247,7 +248,7 @@ func (g *Guard) ConfirmSession(ctx context.Context, user *storage.User, sessionI
 	}
 	slog.Warn("sign-in dropped: the password changed meanwhile, or could not be read again", "user_id", user.ID, "error", err)
 	if err := g.Store.DeleteUserSession(context.WithoutCancel(ctx), sessionID); err != nil {
-		slog.Error("sign-in dropped, but its session was not deleted", "user_id", user.ID, "session_id", sessionID, "error", err)
+		slog.Error("sign-in dropped, but its session was not deleted", "user_id", user.ID, "session_id", shorten.To(sessionID, 8), "error", err)
 	}
 	return false
 }

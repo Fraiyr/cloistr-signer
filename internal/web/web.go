@@ -1103,7 +1103,7 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 // holding a key restored from those seals lock it on their next reconcile pass.
 func (h *Handler) endSession(ctx context.Context, sessionID string) {
 	if _, err := h.storage.DeleteSessionSealsBySession(ctx, sessionID); err != nil {
-		slog.Warn("end session: delete seals", "session_id", sessionID, "error", err)
+		slog.Warn("end session: delete seals", "session_id", shorten.To(sessionID, 8), "error", err)
 	}
 	h.storage.DeleteUserSession(ctx, sessionID)
 }
