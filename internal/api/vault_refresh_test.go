@@ -501,3 +501,30 @@ func TestRestoreKeysOnStartup_NoVaultClient(t *testing.T) {
 		t.Error("ready without the Vault it needs")
 	}
 }
+
+// Ready by the deadline with Vault still down: the restore goes on trying.
+func TestRestoreKeysOnStartup_KeepsTryingAfterDeadline(t *testing.T) {
+	prev := restoreRetryEvery
+	restoreRetryEvery = 5 * time.Millisecond
+	t.Cleanup(func() { restoreRetryEvery = prev })
+	var asked atomic.Int32
+	srv := fakeVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if asked.Add(1) < 5 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte(`{"auth":{"lease_duration":3600}}`))
+	})
+	h, store := testHandler(t)
+	h.vaultClient = mustVaultClient(t, srv.URL)
+	createUserWithSession(t, store, "u", "tok", time.Now().Add(time.Hour), nil)
+	pk := addVaultKey(t, store, "u")
+	h.signer.MarkStartupLoadDone() // stands for the deadline
+	if !h.signer.IsReady() {
+		t.Fatal("setup: not ready")
+	}
+	h.RestoreKeysOnStartup(t.Context())
+	if !h.signer.IsKeyLoaded(pk) {
+		t.Error("the key was given up on")
+	}
+}

@@ -801,29 +801,85 @@ func (h *Handler) regrantForSession(ctx context.Context, sessionID string) (*sta
 	return g, resp
 }
 
+// signOutContext is for work a sign-out must finish even if the browser has left
+// the page. Its limit stays below the server's write timeout.
+func signOutContext(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+}
+
 // endSessions deletes every sign-in session of userID except keep (empty: all of
-// them) and revokes their Vault tokens. Seals are not touched; see revokeUserSeals.
-func (h *Handler) endSessions(ctx context.Context, userID, keep string) int {
-	sessions, err := h.storage.ListUserSessions(ctx, userID)
-	if err != nil {
-		slog.Error("end sessions: list", "user_id", userID, "error", err)
-		return 0
+// them), then revokes their Vault tokens. Seals are not touched; see
+// revokeUserSeals. Errors are logged here; the caller decides what to answer.
+func (h *Handler) endSessions(ctx context.Context, userID, keep string) (int, error) {
+	sessions, listErr := h.storage.ListUserSessions(ctx, userID)
+	if listErr != nil {
+		slog.Error("end sessions: list", "user_id", userID, "error", listErr)
+		if keep != "" {
+			return 0, listErr
+		}
 	}
-	n := 0
+	if keep == "" {
+		// All at once. Without the list their Vault tokens run out by themselves.
+		if err := h.storage.DeleteUserSessions(ctx, userID); err != nil {
+			slog.Error("end sessions: delete", "user_id", userID, "error", err)
+			return 0, err
+		}
+		h.revokeVaultTokens(ctx, sessions)
+		return len(sessions), nil
+	}
+	var ended []*storage.UserSession
+	var errs []error
 	for _, s := range sessions {
 		if s.ID == keep {
 			continue
 		}
-		if s.VaultToken != "" && h.vaultClient != nil && h.config.Vault.Enabled {
-			if err := h.vaultClient.RevokeToken(ctx, s.VaultToken); err != nil {
-				slog.Warn("failed to revoke vault token", "error", err, "session_id", s.ID)
-			}
-		}
 		if err := h.storage.DeleteUserSession(ctx, s.ID); err != nil {
 			slog.Error("end sessions: delete", "user_id", userID, "session_id", s.ID, "error", err)
+			errs = append(errs, err)
 			continue
 		}
-		n++
+		ended = append(ended, s)
 	}
-	return n
+	h.revokeVaultTokens(ctx, ended)
+	return len(ended), errors.Join(errs...)
+}
+
+const (
+	revokeWait  = 3 * time.Second  // how long a sign-out waits for its tokens' revocation
+	revokeLimit = 15 * time.Minute // for all of them: an account can have thousands
+)
+
+// revokeVaultTokens revokes the Vault tokens of sessions that are deleted
+// already. It goes on in the background after revokeWait.
+func (h *Handler) revokeVaultTokens(ctx context.Context, sessions []*storage.UserSession) {
+	if h.vaultClient == nil || !h.config.Vault.Enabled {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeLimit)
+	done := make(chan struct{})
+	go func() {
+		defer cancel()
+		defer close(done)
+		sem := make(chan struct{}, h.vaultRefreshConcurrency())
+		var wg sync.WaitGroup
+		for _, s := range sessions {
+			if s.VaultToken == "" {
+				continue
+			}
+			sem <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if err := h.vaultClient.RevokeToken(ctx, s.VaultToken); err != nil {
+					slog.Warn("failed to revoke vault token", "error", err, "session_id", s.ID)
+				}
+			}()
+		}
+		wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(revokeWait):
+	}
 }
