@@ -468,6 +468,11 @@ func (h *Handler) cmdDeleteKey(ctx context.Context, id string) string {
 		return fmt.Sprintf("Error deleting key: %v", err)
 	}
 
+	if key.OwnerID != "" {
+		if err := h.storage.RecordSecurityEvent(ctx, key.OwnerID, storage.SecurityKeyRemoved, true); err != nil {
+			slog.Error("security event not recorded", "user_id", key.OwnerID, "error", err)
+		}
+	}
 	slog.Info("admin deleted key", "id", id, "name", key.Name)
 
 	return fmt.Sprintf("✅ Key deleted: %s (%s)", key.Name, id)

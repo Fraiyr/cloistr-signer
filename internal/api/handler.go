@@ -5883,6 +5883,9 @@ func (h *Handler) handleDeleteFrostKey(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 
+	if key.OwnerID != "" {
+		h.noteSecurityEvent(r.Context(), key.OwnerID, storage.SecurityKeyRemoved, true)
+	}
 	slog.Info("deleted FROST key", "id", id, "user_id", claims.UserID)
 	h.jsonResponse(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
@@ -6220,7 +6223,6 @@ func (h *Handler) handleImportFrostShare(w http.ResponseWriter, r *http.Request)
 			h.errorResponse(w, http.StatusInternalServerError, "failed to create FROST key")
 			return
 		}
-		h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityKeyAdded, true)
 		slog.Info("created FROST key from import", "key_id", frostKeyID, "pubkey", shorten.ID(pubkey))
 	}
 
@@ -6243,6 +6245,9 @@ func (h *Handler) handleImportFrostShare(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if newKey != nil {
+		h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityKeyAdded, true)
+	}
 	slog.Info("imported FROST share", "key_id", frostKeyID, "share_index", bundle.ShareIndex)
 	h.jsonResponse(w, http.StatusOK, FrostShareResponse{
 		ID:         share.ID,
