@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -559,5 +560,32 @@ func TestRecovery_OptOutRoundTripsThroughSettings(t *testing.T) {
 		if got := !f.h.recoveryDisabled(ctx, f.user.ID); got != enabled {
 			t.Errorf("enabled = %v, want %v", got, enabled)
 		}
+	}
+}
+
+// Whoever cannot prove the account's own key learns nothing from the refusal: not
+// that the name exists, nor that its owner turned recovery off.
+func TestRecovery_OneRefusalForEveryStranger(t *testing.T) {
+	f := newRecoveryFixture(t)
+	stranger := nostr.GeneratePrivateKey()
+	try := func(username, priv string) string {
+		challenge := f.requestChallenge(t, username)
+		w := f.post(t, "/api/v1/recovery/complete", recoveryCompleteRequest{
+			Challenge: challenge, SignedEvent: signChallenge(t, priv, challenge, time.Now()), NewPassword: "attacker-password",
+		})
+		return fmt.Sprintf("%d %s", w.Code, strings.TrimSpace(w.Body.String()))
+	}
+	want := try("nobody-here", stranger)
+	if got := try("alice", stranger); got != want {
+		t.Errorf("wrong key: %s\nunknown name: %s", got, want)
+	}
+	if err := f.store.SetSetting(t.Context(), recoveryOptOutKey(f.user.ID), "true"); err != nil {
+		t.Fatal(err)
+	}
+	if got := try("alice", stranger); got != want {
+		t.Errorf("wrong key, recovery off: %s\nunknown name: %s", got, want)
+	}
+	if got := try("alice", f.priv); !strings.Contains(got, "disabled") {
+		t.Errorf("the owner is not told that recovery is off: %s", got)
 	}
 }
