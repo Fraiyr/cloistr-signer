@@ -361,7 +361,7 @@ func New(cfg *config.Config, store storage.Storage, status StatusProvider, reqHa
 		templates[page] = tmpl
 	}
 
-	return &Handler{
+	h := &Handler{
 		config:  cfg,
 		storage: store,
 		authConfig: &auth.Config{
@@ -377,7 +377,12 @@ func New(cfg *config.Config, store storage.Storage, status StatusProvider, reqHa
 		status:        status,
 		reqHandler:    reqHandler,
 		discovery:     disc,
-	}, nil
+	}
+	h.signOut = func(ctx context.Context, _, sessionID string) error {
+		h.endSession(ctx, sessionID)
+		return nil
+	}
+	return h, nil
 }
 
 // RegisterRoutes registers web UI routes

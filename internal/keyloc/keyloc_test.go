@@ -125,15 +125,3 @@ func TestPeers(t *testing.T) {
 		t.Errorf("Peers = %v, %v, want none after the other went quiet", got, err)
 	}
 }
-
-func TestSignOuts(t *testing.T) {
-	mr := miniredis.RunT(t)
-	a, b := newTestRegistry(t, mr, "10.0.0.1:7778"), newTestRegistry(t, mr, "10.0.0.2:7778")
-	ctx := context.Background()
-	if err := a.RecordSignOut(ctx, "u"); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := b.SignOuts(ctx); err != nil || got["u"] == 0 || len(got) != 1 {
-		t.Errorf("SignOuts = %v, %v, want u", got, err)
-	}
-}

@@ -2,34 +2,42 @@ package api
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"maps"
 	"time"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
 // Signing out everywhere promises "locks your keys", and every replica can hold
 // them. The others are told at once (evictRemote). One that misses that finds the
-// sign-out in the shared record within signOutSweepEvery.
+// sign-out in the database within signOutSweepEvery.
 //
 // The record, and not merely "this user has no session": a session that ran out
 // by itself does not stop the user's connected apps.
 
-const signOutSweepEvery = 20 * time.Second
+const (
+	signOutSweepEvery = 20 * time.Second
+	signOutSweepBack  = time.Hour
+)
 
 // unloadUserKeysEverywhere drops the keys userID has to unlock, on this replica
-// and on all others. Call it after the user's sessions are deleted.
-func (h *Handler) unloadUserKeysEverywhere(ctx context.Context, userID string) {
+// and on all others. Call it after the user's sessions are deleted. An error means
+// that another replica may not have heard of it.
+func (h *Handler) unloadUserKeysEverywhere(ctx context.Context, userID string) error {
+	err := h.storage.RecordSignOut(ctx, userID)
+	if errors.Is(err, storage.ErrUserNotFound) {
+		err = nil // an account that is gone; its keys go on their next use
+	}
+	if err != nil {
+		slog.Error("sign-out not recorded for the other replicas", "user_id", userID, "error", err)
+	}
 	pubkeys := h.unloadUserVaultKeys(ctx, userID)
-	if h.forward == nil {
-		return
-	}
-	if l, ok := h.forward.locator.(signOutLog); ok {
-		if err := l.RecordSignOut(ctx, userID); err != nil {
-			slog.Error("sign-out not recorded for the other replicas", "user_id", userID, "error", err)
-		}
-	}
-	if len(pubkeys) > 0 {
+	if h.forward != nil && len(pubkeys) > 0 {
 		h.forward.evictRemote(ctx, pubkeys)
 	}
+	return err
 }
 
 // relockIfSignedOut drops userID's keys and seals again if they signed out while
@@ -55,7 +63,7 @@ func (h *Handler) relockIfSignedOut(ctx context.Context, userID string) bool {
 
 // RunSignOutSweep applies recorded sign-outs until ctx ends.
 func (h *Handler) RunSignOutSweep(ctx context.Context) {
-	done := map[string]int64{}
+	done := map[string]time.Time{}
 	t := time.NewTicker(signOutSweepEvery)
 	defer t.Stop()
 	for {
@@ -70,26 +78,17 @@ func (h *Handler) RunSignOutSweep(ctx context.Context) {
 
 // sweepSignOuts drops the keys of users who signed out everywhere and have not
 // signed in again. done holds the sign-outs dealt with already.
-func (h *Handler) sweepSignOuts(ctx context.Context, done map[string]int64) {
-	if h.forward == nil {
-		return
-	}
-	l, ok := h.forward.locator.(signOutLog)
-	if !ok {
-		return
-	}
-	outs, err := l.SignOuts(ctx)
+func (h *Handler) sweepSignOuts(ctx context.Context, done map[string]time.Time) {
+	ctx, cancel := context.WithTimeout(ctx, signOutSweepEvery)
+	defer cancel()
+	outs, err := h.storage.SignOuts(ctx, time.Now().Add(-signOutSweepBack))
 	if err != nil {
 		slog.Warn("sign-out sweep: cannot read the record", "error", err)
 		return
 	}
-	for userID := range done {
-		if _, ok := outs[userID]; !ok {
-			delete(done, userID)
-		}
-	}
+	maps.DeleteFunc(done, func(userID string, _ time.Time) bool { _, ok := outs[userID]; return !ok })
 	for userID, at := range outs {
-		if done[userID] == at {
+		if done[userID].Equal(at) {
 			continue
 		}
 		sessions, err := h.storage.ListUserSessions(ctx, userID)

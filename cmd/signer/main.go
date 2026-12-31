@@ -496,6 +496,7 @@ func main() {
 	var forwardServer *http.Server
 	var keyLocations *keyloc.Registry
 	stopKeyLocationRefresh := func() {}
+	go apiHandler.RunSignOutSweep(ctx)
 	if cfg.ForwardSecret != "" && cfg.CacheURL != "" {
 		self, err := keyloc.SelfAddr(cfg.PodIP, cfg.ForwardPort)
 		if err != nil {
@@ -509,7 +510,6 @@ func main() {
 			refreshCtx, stopRefresh := context.WithCancel(ctx)
 			stopKeyLocationRefresh = stopRefresh
 			go reg.Run(refreshCtx, nip46Signer.LoadedKeyPubkeys)
-			go apiHandler.RunSignOutSweep(ctx)
 			forwardServer = &http.Server{
 				Addr:         ":" + cfg.ForwardPort,
 				Handler:      apiHandler.ForwardHandler(),
@@ -525,6 +525,9 @@ func main() {
 		}
 	} else {
 		slog.Info("cross-replica forwarding disabled (needs SIGNER_FORWARD_SECRET and CACHE_URL)")
+	}
+	if forwardServer == nil {
+		slog.Warn("run one replica only: without forwarding, a second one does not get requests for the keys it holds, and hears of a sign-out only after up to 20 seconds")
 	}
 
 	// Wait for shutdown signal

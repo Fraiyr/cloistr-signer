@@ -335,6 +335,8 @@ func (ps *PostgresStorage) migrate() error {
 	ALTER TABLE signer_web_sessions ADD COLUMN IF NOT EXISTS vault_token TEXT;
 	ALTER TABLE signer_web_sessions ADD COLUMN IF NOT EXISTS vault_token_dead_at TIMESTAMPTZ;
 	ALTER TABLE signer_web_sessions ADD COLUMN IF NOT EXISTS vault_token_lease_end TIMESTAMPTZ;
+	-- When the user last signed out everywhere; every replica reads it.
+	ALTER TABLE signer_web_accounts ADD COLUMN IF NOT EXISTS signed_out_at TIMESTAMPTZ;
 
 	-- P4d: vault_token on NIP-46 sessions (populated at web-UI connect
 	-- time), required for FROST-key cosign dispatch. NULL for
@@ -1743,6 +1745,28 @@ func (ps *PostgresStorage) UpdateLastLogin(ctx context.Context, userID string, a
 	return ps.updateUserRow(ctx, `UPDATE signer_web_accounts SET last_login_at = $1 WHERE id = $2`, at, userID)
 }
 
+func (ps *PostgresStorage) RecordSignOut(ctx context.Context, userID string) error {
+	return ps.updateUserRow(ctx, `UPDATE signer_web_accounts SET signed_out_at = $1 WHERE id = $2`, time.Now(), userID)
+}
+
+func (ps *PostgresStorage) SignOuts(ctx context.Context, since time.Time) (map[string]time.Time, error) {
+	rows, err := ps.db.QueryContext(ctx, `SELECT id, signed_out_at FROM signer_web_accounts WHERE signed_out_at > $1`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var id string
+		var at time.Time
+		if err := rows.Scan(&id, &at); err != nil {
+			return nil, err
+		}
+		out[id] = at
+	}
+	return out, rows.Err()
+}
+
 func (ps *PostgresStorage) updateUserRow(ctx context.Context, query string, args ...any) error {
 	result, err := ps.db.ExecContext(ctx, query, args...)
 	if err != nil {
@@ -2108,6 +2132,11 @@ func (ps *PostgresStorage) CapUnusedBunkerSecrets(ctx context.Context, maxAge ti
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+func (ps *PostgresStorage) DeleteUnusedBunkerSecrets(ctx context.Context, keyPubkey string) error {
+	_, err := ps.db.ExecContext(ctx, `DELETE FROM signer_bunker_secrets WHERE key_pubkey = $1 AND used_at IS NULL`, keyPubkey)
+	return err
 }
 
 func (ps *PostgresStorage) CleanExpiredBunkerSecrets(ctx context.Context) error {

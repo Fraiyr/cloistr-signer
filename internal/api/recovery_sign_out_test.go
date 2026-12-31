@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -136,7 +138,8 @@ func TestRecovery_ThresholdKeyIsNoProof(t *testing.T) {
 	}
 }
 
-// After a recovery no app has access any more. Another account's apps stay.
+// After a recovery no app has access any more, nor a link to get it. Another
+// account's apps and links stay.
 func TestRecovery_RemovesAppAccess(t *testing.T) {
 	f := newRecoveryFixture(t)
 	keys, err := f.store.ListKeys(t.Context(), f.user.ID)
@@ -149,6 +152,12 @@ func TestRecovery_RemovesAppAccess(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, pk := range []string{keys[0].Pubkey, other} {
+		if err := f.store.CreateBunkerSecret(t.Context(), &storage.BunkerSecret{ID: pk, KeyPubkey: pk, Secret: "link-" + pk,
+			CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if w := recoverAccount(t, f, "a-brand-new-password"); w.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
 	}
@@ -157,5 +166,37 @@ func TestRecovery_RemovesAppAccess(t *testing.T) {
 	}
 	if p, err := f.store.ListPermissions(t.Context(), other); err != nil || len(p) != 1 {
 		t.Errorf("another account: %d grants, %v", len(p), err)
+	}
+	if _, err := f.store.ValidateBunkerSecret(t.Context(), keys[0].Pubkey, "link-"+keys[0].Pubkey); err == nil {
+		t.Error("a connect link made before the recovery still works")
+	}
+	if _, err := f.store.ValidateBunkerSecret(t.Context(), other, "link-"+other); err != nil {
+		t.Errorf("another account's connect link: %v", err)
+	}
+}
+
+// Threshold keys can have grants too. On SQLite: the memory store refuses them.
+func TestDeleteAppAccess_ThresholdKeys(t *testing.T) {
+	store, err := storage.NewSQLiteStorage(filepath.Join(t.TempDir(), "signer.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{storage: store}
+	own, other := strings.Repeat("a3", 32), strings.Repeat("a4", 32)
+	for pk, owner := range map[string]string{own: "u", other: "v"} {
+		if err := store.CreateFrostKey(t.Context(), &storage.FrostKey{ID: pk[:16], Name: owner, Pubkey: pk, OwnerID: owner}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetPermission(t.Context(), &storage.Permission{KeyID: pk, UserPubkey: "app", Methods: []string{"*"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.deleteAppAccess(t.Context(), "u", nil); err != nil {
+		t.Fatal(err)
+	}
+	for pk, want := range map[string]int{own: 0, other: 1} {
+		if p, err := store.ListPermissions(t.Context(), pk); err != nil || len(p) != want {
+			t.Errorf("%s: %d grants, %v; want %d", pk[:4], len(p), err, want)
+		}
 	}
 }

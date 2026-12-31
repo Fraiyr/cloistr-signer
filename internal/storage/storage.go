@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sync"
 	"time"
 
@@ -625,6 +626,10 @@ type Storage interface {
 	UpdateUser(ctx context.Context, user *User) error
 	UpdatePassword(ctx context.Context, userID, hash string) error
 	UpdateLastLogin(ctx context.Context, userID string, at time.Time) error
+	// RecordSignOut notes that userID signed out everywhere just now, and SignOuts
+	// returns when each user last did, if after since. Every replica reads them.
+	RecordSignOut(ctx context.Context, userID string) error
+	SignOuts(ctx context.Context, since time.Time) (map[string]time.Time, error)
 	DeleteUser(ctx context.Context, id string) error
 	IncrementFailedLogins(ctx context.Context, userID string) error
 	// ConsumeBackupCode removes one hashed backup code if it is still stored
@@ -711,6 +716,8 @@ type Storage interface {
 	CreateBunkerSecret(ctx context.Context, secret *BunkerSecret) error
 	ValidateBunkerSecret(ctx context.Context, keyPubkey, secret string) (*BunkerSecret, error)
 	DeleteBunkerSecret(ctx context.Context, id string) error
+	// DeleteUnusedBunkerSecrets ends every connect link of a key not used yet.
+	DeleteUnusedBunkerSecrets(ctx context.Context, keyPubkey string) error
 	CleanExpiredBunkerSecrets(ctx context.Context) error
 	// CapUnusedBunkerSecrets shortens every unused secret to at most maxAge
 	// from its creation, and reports how many it shortened.
@@ -844,6 +851,7 @@ type MemoryStorage struct {
 	userSessionsByUser map[string]map[string]*UserSession // userID -> sessionID -> UserSession
 	sessionSeals       map[string]*SessionSeal            // id -> SessionSeal
 	bunkerSecrets      map[string]*BunkerSecret           // secret value -> BunkerSecret
+	signOuts           map[string]time.Time               // user ID -> last signed out everywhere
 	settings           map[string]string                  // key -> value
 	// FROST threshold signing
 	frostKeys           map[string]*FrostKey           // id -> FrostKey
@@ -889,6 +897,7 @@ func NewMemoryStorage() *MemoryStorage {
 		userSessionsByUser:  make(map[string]map[string]*UserSession),
 		sessionSeals:        make(map[string]*SessionSeal),
 		bunkerSecrets:       make(map[string]*BunkerSecret),
+		signOuts:            make(map[string]time.Time),
 		settings:            make(map[string]string),
 		frostKeys:           make(map[string]*FrostKey),
 		frostKeysByPubkey:   make(map[string]*FrostKey),
@@ -1805,6 +1814,24 @@ func (m *MemoryStorage) UpdateLastLogin(ctx context.Context, userID string, at t
 	return nil
 }
 
+func (m *MemoryStorage) RecordSignOut(ctx context.Context, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.users[userID] == nil {
+		return ErrUserNotFound
+	}
+	m.signOuts[userID] = time.Now()
+	return nil
+}
+
+func (m *MemoryStorage) SignOuts(ctx context.Context, since time.Time) (map[string]time.Time, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := maps.Clone(m.signOuts)
+	maps.DeleteFunc(out, func(_ string, at time.Time) bool { return !at.After(since) })
+	return out, nil
+}
+
 func (m *MemoryStorage) ResetFailedLogins(ctx context.Context, userID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2157,6 +2184,15 @@ func (m *MemoryStorage) DeleteBunkerSecret(ctx context.Context, id string) error
 			return nil
 		}
 	}
+	return nil
+}
+
+func (m *MemoryStorage) DeleteUnusedBunkerSecrets(ctx context.Context, keyPubkey string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	maps.DeleteFunc(m.bunkerSecrets, func(_ string, bs *BunkerSecret) bool {
+		return bs.KeyPubkey == keyPubkey && bs.UsedAt == nil
+	})
 	return nil
 }
 

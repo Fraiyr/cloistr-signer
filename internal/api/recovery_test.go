@@ -174,8 +174,9 @@ func TestRecovery_HappyPathResetsPasswordAndRestoresKey(t *testing.T) {
 	if err != nil || got != f.priv {
 		t.Errorf("key not re-wrapped under the new passphrase (err=%v)", err)
 	}
-	if !f.h.signer.IsKeyLoaded(f.pub) {
-		t.Error("recovered key was not loaded into the signer runtime")
+	// It ends signed out everywhere, so nothing signs until the owner signs in.
+	if f.h.signer.IsKeyLoaded(f.pub) {
+		t.Error("the recovered key is loaded although nobody is signed in")
 	}
 }
 

@@ -2619,9 +2619,9 @@ func (h *Handler) signOutEverywhere(ctx context.Context, userID, why string) (en
 	consentErr := h.storage.RevokeAllAppConsents(ctx, userID)
 
 	// Unregister user's Vault-encrypted keys from signer runtime
-	h.unloadUserKeysEverywhere(ctx, userID)
+	keysErr := h.unloadUserKeysEverywhere(ctx, userID)
 
-	err = errors.Join(endErr, consentErr)
+	err = errors.Join(endErr, consentErr, keysErr)
 	if err != nil {
 		slog.Error("sign out everywhere: not complete", "user_id", userID, "reason", why, "error", err)
 	}
@@ -2642,10 +2642,30 @@ func (h *Handler) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	claims, err := h.validateAuthHeader(r)
 
+	// In the address, not in a header: a page signs out while it closes, and a
+	// preflight could lose that request.
+	account := strings.ToLower(r.URL.Query().Get("account"))
+	if err == nil && account != "" {
+		own, ownErr := h.isAccountPubkey(r.Context(), claims.UserID, account)
+		if ownErr != nil {
+			slog.Error("session logout: check the named account", "user_id", claims.UserID, "error", ownErr)
+			h.errorResponse(w, http.StatusInternalServerError, "could not end the session")
+			return
+		}
+		if !own {
+			h.errorResponseCode(w, http.StatusConflict, "account_mismatch", "somebody else is signed in here")
+			return
+		}
+	}
+
 	// The cookie goes with the session, not before (see handleUserLogout).
 	done := func() {
 		h.clearBrowserCookies(w, r, claims)
-		h.jsonResponse(w, http.StatusOK, map[string]string{"message": "signed out of this session"})
+		answer := map[string]string{"message": "signed out of this session"}
+		if err == nil && account != "" {
+			answer["account"] = account
+		}
+		h.jsonResponse(w, http.StatusOK, answer)
 	}
 	if err != nil || claims.SessionID == "" {
 		done()
@@ -2658,6 +2678,27 @@ func (h *Handler) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	done()
+}
+
+// isAccountPubkey reports whether pubkey is one userID is known by: any of their
+// keys, threshold keys included, or with no keys the derived identity.
+func (h *Handler) isAccountPubkey(ctx context.Context, userID, pubkey string) (bool, error) {
+	keys, err := h.storage.ListKeys(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	if slices.ContainsFunc(keys, func(k *storage.Key) bool { return k.Pubkey == pubkey }) {
+		return true, nil
+	}
+	threshold, err := h.storage.ListFrostKeysByOwner(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	if slices.ContainsFunc(threshold, func(k *storage.FrostKey) bool { return k.Pubkey == pubkey }) {
+		return true, nil
+	}
+	identity, err := h.identityPubkey(ctx, userID)
+	return err == nil && identity == pubkey, err
 }
 
 // EndSession signs userID out of one session: the session, its Vault token and
@@ -2684,7 +2725,7 @@ func (h *Handler) EndSession(ctx context.Context, userID, sessionID string) erro
 	slog.Info("signed out of one session", "user_id", userID, "session_id", sess.ID)
 	if !h.hasLiveSession(ctx, userID) {
 		h.revokeUserSeals(ctx, userID, "last session signed out")
-		h.unloadUserKeysEverywhere(ctx, userID)
+		_ = h.unloadUserKeysEverywhere(ctx, userID) // logged there; the session itself is gone
 		slog.Info("last session signed out: keys unloaded", "user_id", userID)
 	}
 	return nil
@@ -2940,7 +2981,7 @@ func (h *Handler) handleUserChangePassword(w http.ResponseWriter, r *http.Reques
 	stay, stayResp := h.regrantForSession(ctx, claims.SessionID)
 	ended, endErr := h.endSessions(ctx, user.ID, claims.SessionID)
 	dropped := h.revokeUserSeals(ctx, user.ID, "password changed")
-	h.unloadUserKeysEverywhere(ctx, user.ID)
+	endErr = errors.Join(endErr, h.unloadUserKeysEverywhere(ctx, user.ID))
 	if h.stay != nil {
 		var vaultToken string
 		if cur, err := h.storage.GetUserSession(ctx, claims.SessionID); err == nil && cur != nil {
@@ -3312,8 +3353,12 @@ func (h *Handler) handleUserSessions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.revokeUserSeals(ctx, claims.UserID, "all sessions revoked")
-		h.unloadUserKeysEverywhere(ctx, claims.UserID)
+		keysErr := h.unloadUserKeysEverywhere(ctx, claims.UserID)
 		h.clearBrowserCookies(w, r, claims)
+		if keysErr != nil {
+			h.errorResponse(w, http.StatusInternalServerError, "all sessions are ended, but your keys may not be locked everywhere yet; sign in and sign out everywhere again")
+			return
+		}
 		h.jsonResponse(w, http.StatusOK, map[string]string{"message": "all sessions revoked"})
 
 	default:

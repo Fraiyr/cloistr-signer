@@ -75,12 +75,6 @@ type peerLister interface {
 	Peers(ctx context.Context) ([]string, error)
 }
 
-// signOutLog is implemented by locators that carry sign-outs between replicas.
-type signOutLog interface {
-	RecordSignOut(ctx context.Context, userID string) error
-	SignOuts(ctx context.Context) (map[string]int64, error)
-}
-
 // forwardedRequest is the sealed payload: everything the holder needs to
 // re-run the session request as the user.
 type forwardedRequest struct {

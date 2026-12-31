@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,21 +12,12 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
-// podRegistry stands in for the Dragonfly registry: which replicas there are,
-// and who signed out. A key's location is never known, as when another replica
-// has overwritten the record.
-type podRegistry struct {
-	peers []string
-	outs  map[string]int64
-}
+// podRegistry stands in for the Dragonfly registry of replicas. A key's location
+// is never known, as when another replica has overwritten the record.
+type podRegistry struct{ peers []string }
 
 func (*podRegistry) Lookup(context.Context, string) (string, bool) { return "", false }
 func (p *podRegistry) Peers(context.Context) ([]string, error)     { return p.peers, nil }
-func (p *podRegistry) RecordSignOut(_ context.Context, id string) error {
-	p.outs[id] = time.Now().UnixNano()
-	return nil
-}
-func (p *podRegistry) SignOuts(context.Context) (map[string]int64, error) { return p.outs, nil }
 
 // twoPods: both hold the user's keys, as after a start. The request comes to b.
 func twoPods(t *testing.T) (a, b *Handler, store storage.Storage, regA, regB *podRegistry, keys []string) {
@@ -33,8 +25,10 @@ func twoPods(t *testing.T) (a, b *Handler, store storage.Storage, regA, regB *po
 	a, mem := testHandler(t)
 	b, _ = testHandler(t)
 	b.storage = mem
-	outs := map[string]int64{}
-	regA, regB = &podRegistry{outs: outs}, &podRegistry{outs: outs}
+	if err := mem.CreateUser(t.Context(), &storage.User{ID: "u", Username: "u", Role: "user"}); err != nil {
+		t.Fatal(err)
+	}
+	regA, regB = &podRegistry{}, &podRegistry{}
 	if err := a.SetForwarding(testForwardSecret, regA); err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +103,7 @@ func TestSignOut_BothPods(t *testing.T) {
 func TestSignOutSweep(t *testing.T) {
 	a, b, _, _, regB, keys := twoPods(t)
 	regB.peers = nil // the message goes nowhere
-	done := map[string]int64{}
+	done := map[string]time.Time{}
 	a.sweepSignOuts(t.Context(), done)
 	if !a.signer.IsKeyLoaded(keys[0]) {
 		t.Fatal("unloaded although nobody signed out")
@@ -130,9 +124,62 @@ func TestSignOutSweep(t *testing.T) {
 	}
 	a.signer.RegisterKey(keys[0], strings.Repeat("11", 32))
 	a.sweepSignOuts(t.Context(), done)
-	regB.outs["u"]++
+	if err := a.storage.RecordSignOut(t.Context(), "u"); err != nil {
+		t.Fatal(err)
+	}
 	a.sweepSignOuts(t.Context(), done)
 	if !a.signer.IsKeyLoaded(keys[0]) {
 		t.Error("the key of a user who signed in again was unloaded")
+	}
+}
+
+// If the sign-out cannot be recorded, the person hears that it is not complete.
+func TestSignOut_NotRecorded(t *testing.T) {
+	h, store := testHandler(t)
+	h.storage = noRecordStore{store}
+	for name, handler := range map[string]http.HandlerFunc{http.MethodPost: h.handleUserLogout, http.MethodDelete: h.handleUserSessions} {
+		token, _, err := sessionJWT(h, "u", "u")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(name, "/", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("%s: status %d, want 500", name, rec.Code)
+		}
+	}
+}
+
+type noRecordStore struct{ storage.Storage }
+
+func (noRecordStore) RecordSignOut(context.Context, string) error { return errors.New("database down") }
+
+// A recovery answered by one replica unloads the keys on both.
+func TestRecovery_BothPods(t *testing.T) {
+	f := newRecoveryFixture(t)
+	other, _ := testHandler(t)
+	other.storage = f.store
+	reg := &podRegistry{}
+	if err := f.h.SetForwarding(testForwardSecret, reg); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.SetForwarding(testForwardSecret, &podRegistry{}); err != nil {
+		t.Fatal(err)
+	}
+	f.h.forward.allowAnyAddr = true
+	srv := httptest.NewServer(other.ForwardHandler())
+	t.Cleanup(srv.Close)
+	reg.peers = []string{strings.TrimPrefix(srv.URL, "http://")}
+	pk := addVaultKey(t, f.store, f.user.ID)
+	for _, h := range []*Handler{f.h, other} {
+		h.signer.RegisterKey(pk, strings.Repeat("11", 32))
+	}
+	if w := recoverAccount(t, f, "a-brand-new-password"); w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	if f.h.signer.IsKeyLoaded(pk) || other.signer.IsKeyLoaded(pk) {
+		t.Errorf("still loaded: here %v, on the other replica %v", f.h.signer.IsKeyLoaded(pk), other.signer.IsKeyLoaded(pk))
 	}
 }

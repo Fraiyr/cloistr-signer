@@ -103,6 +103,7 @@ type Signer struct {
 	keyRelays              map[string][]string               // pubkey -> configured relays (from storage)
 	proxyKeys              map[string]string                 // pubkey -> bunker URI (for proxy keys)
 	frostKeys              map[string]string                 // pubkey -> frost key ID (for FROST keys)
+	grantUses              sync.Map                          // key + client -> when its last use was written
 	pendingCtx             map[string]*pendingRequestContext // requestID -> context
 	pendingCtxLock         sync.RWMutex
 	seenEvents             map[string]time.Time // event ID -> first seen time (per-replica dedup across relays)
@@ -922,7 +923,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 		// Update last used timestamp (async, don't block on this)
 		go func() {
 			defer safe.Recover("recording when a grant was used")
-			if err := s.storage.UpdatePermissionLastUsed(ctx, targetPubkey, clientPubkey); err != nil {
+			if err := s.recordGrantUse(ctx, targetPubkey, clientPubkey); err != nil {
 				slog.Debug("failed to update last used timestamp", "error", err)
 			}
 		}()
@@ -971,7 +972,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 		// Update last used timestamp (async)
 		go func() {
 			defer safe.Recover("recording when a grant was used")
-			if err := s.storage.UpdatePermissionLastUsed(ctx, targetPubkey, clientPubkey); err != nil {
+			if err := s.recordGrantUse(ctx, targetPubkey, clientPubkey); err != nil {
 				slog.Debug("failed to update last used timestamp", "error", err)
 			}
 		}()
@@ -1649,6 +1650,20 @@ func jitterUpTo(maxMs int) {
 	}
 	n := (int(b[0])<<8 | int(b[1])) % maxMs
 	time.Sleep(time.Duration(n) * time.Millisecond)
+}
+
+// grantUseEvery is how often the time of a grant's last use is written. Each
+// request used to write it, all to one row: when the database was slow they
+// queued there and held the connections that other requests needed.
+const grantUseEvery = time.Minute
+
+func (s *Signer) recordGrantUse(ctx context.Context, keyPubkey, clientPubkey string) error {
+	id, now := keyPubkey+clientPubkey, time.Now()
+	if last, ok := s.grantUses.Load(id); ok && now.Sub(last.(time.Time)) < grantUseEvery {
+		return nil
+	}
+	s.grantUses.Store(id, now)
+	return s.storage.UpdatePermissionLastUsed(ctx, keyPubkey, clientPubkey)
 }
 
 func (s *Signer) handleSignEvent(ctx context.Context, targetPubkey, privateKey, clientPubkey string, params []string, perm *storage.Permission) (string, error) {
