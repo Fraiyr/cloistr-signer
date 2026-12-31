@@ -8,10 +8,11 @@ import (
 	"testing"
 )
 
-// Every function that stores a grant or a key notes it: one that does not is a way
-// to connect an app, or to add a key, unseen.
+// Every function that stores a grant, or stores or removes a key, notes it: one that
+// does not is a way to connect an app, or to add or remove a key, unseen.
 func TestSecurityEvents_EveryGrantAndKeyIsNoted(t *testing.T) {
 	grants, keys := regexp.MustCompile(`\.SetPermission(IfSlotFree)?\b`), regexp.MustCompile(`storage\.Create(Frost)?Key\(`)
+	removals := regexp.MustCompile(`storage\.Delete(Frost)?Key\(`)
 	// No owner yet, or nobody's: the key made with the account, and a key that an
 	// admin makes over a message.
 	noNote := regexp.MustCompile(`^(\(h \*Handler\) createInitialSigningKey|\(h \*Handler\) [a-zA-Z]*CreateKey\(ctx)`)
@@ -34,8 +35,17 @@ func TestSecurityEvents_EveryGrantAndKeyIsNoted(t *testing.T) {
 				for _, want := range []struct {
 					stores *regexp.Regexp
 					note   string
-				}{{grants, "SecurityAppConnected"}, {keys, "SecurityKeyAdded"}} {
+				}{{grants, "SecurityAppConnected"}, {keys, "SecurityKeyAdded"}, {removals, "SecurityKeyRemoved"}} {
 					if !want.stores.MatchString(fn) || noNote.MatchString(name) {
+						continue
+					}
+					// A function that stores a key may remove it again when a later
+					// step fails. It says "added" only after that.
+					if want.stores == removals && keys.MatchString(fn) {
+						undo := removals.FindAllStringIndex(fn, -1)
+						if strings.Index(fn, "SecurityKeyAdded") < undo[len(undo)-1][0] {
+							t.Errorf("%s: %s notes the key before it is sure to stay", f, name)
+						}
 						continue
 					}
 					found++

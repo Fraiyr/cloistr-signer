@@ -169,7 +169,6 @@ func (h *Handler) handleFrostUserDKGFinalize(w http.ResponseWriter, r *http.Requ
 		h.errorResponse(w, http.StatusInternalServerError, "failed to create key")
 		return
 	}
-	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityKeyAdded, true)
 
 	shareRow := &storage.FrostUserShare{
 		ID:                       shareID,
@@ -197,6 +196,7 @@ func (h *Handler) handleFrostUserDKGFinalize(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	h.noteSecurityEvent(r.Context(), claims.UserID, storage.SecurityKeyAdded, true)
 	slog.Info("frost user-dkg finalize succeeded",
 		"user_id", claims.UserID,
 		"key_id", keyID,
