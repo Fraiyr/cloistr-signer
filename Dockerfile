@@ -10,7 +10,11 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-cert
  && rustup target add wasm32-unknown-unknown \
  && sh /tmp/install-tools.sh /usr/local/bin
 COPY ui/frost-wasm /src/ui/frost-wasm
-RUN /src/ui/frost-wasm/build.sh
+# The CI builder (kaniko) stores what every RUN leaves behind, also in stages
+# that are thrown away. So whatever only this step needs is deleted in the same
+# RUN: cargo's target/ and its downloads.
+RUN /src/ui/frost-wasm/build.sh \
+ && rm -rf /src/ui/frost-wasm/target "${CARGO_HOME:-/root/.cargo}/registry"
 
 # UI stage: build the React SPA from ui/package-lock.json (npm ci fails if the
 # lock and package.json disagree). The built dist is what the signer embeds, so
@@ -34,10 +38,6 @@ RUN apk add --no-cache git ca-certificates
 
 WORKDIR /app
 
-# Copy go mod files first for caching
-COPY go.mod go.sum ./
-RUN go mod download
-
 # Copy source, then the UI built above into internal/web/dist (go:embed in
 # internal/web/spa.go). internal/web/dist is excluded from the build context
 # (.dockerignore), so nothing committed can shadow the fresh build.
@@ -54,10 +54,15 @@ ARG CI_COMMIT_REF_NAME
 ARG CI_PIPELINE_ID
 
 # Build signer and migrate binaries
-RUN LDF=$(go run git.aegis-hq.xyz/coldforge/cloistr-common/buildinfo/ldflags -require) \
- && CGO_ENABLED=0 GOOS=linux go build -ldflags "-w -s $LDF" -o /signer ./cmd/signer
-RUN LDF=$(go run git.aegis-hq.xyz/coldforge/cloistr-common/buildinfo/ldflags -require) \
- && CGO_ENABLED=0 GOOS=linux go build -ldflags "-w -s $LDF" -o /migrate ./cmd/migrate
+# The CI builder (kaniko) stores what every RUN leaves behind, also in stages
+# that are thrown away. So whatever only this step needs is deleted in the same
+# RUN: the Go build cache and the downloaded modules.
+RUN export GOCACHE=/tmp/go-build \
+ && go mod download \
+ && LDF=$(go run git.aegis-hq.xyz/coldforge/cloistr-common/buildinfo/ldflags -require) \
+ && CGO_ENABLED=0 GOOS=linux go build -ldflags "-w -s $LDF" -o /signer ./cmd/signer \
+ && CGO_ENABLED=0 GOOS=linux go build -ldflags "-w -s $LDF" -o /migrate ./cmd/migrate \
+ && rm -rf "$GOCACHE" "$(go env GOMODCACHE)"
 
 # Runtime stage
 FROM alpine:3.24
