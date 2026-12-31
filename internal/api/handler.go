@@ -1277,6 +1277,14 @@ type PermissionResponse struct {
 	AllowedKinds []int    `json:"allowed_kinds,omitempty"`
 	PolicyID     string   `json:"policy_id,omitempty"`
 	Slot         string   `json:"slot"`
+	// What the key's owner knows the app by. AppName and AppURL are what the app
+	// said about itself; CustomName is the owner's own label.
+	AppName    string     `json:"app_name,omitempty"`
+	AppURL     string     `json:"app_url,omitempty"`
+	CustomName string     `json:"custom_name,omitempty"`
+	CreatedAt  *time.Time `json:"created_at,omitempty"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 }
 
 func (h *Handler) handleListPermissions(w http.ResponseWriter, r *http.Request, keyID string) {
@@ -1319,6 +1327,12 @@ func (h *Handler) handleListPermissions(w http.ResponseWriter, r *http.Request, 
 			AllowedKinds: perm.AllowedKinds,
 			PolicyID:     perm.PolicyID,
 			Slot:         perm.Slot,
+			AppName:      perm.AppName,
+			AppURL:       perm.AppURL,
+			CustomName:   perm.CustomName,
+			CreatedAt:    &perm.CreatedAt,
+			LastUsedAt:   perm.LastUsedAt,
+			ExpiresAt:    perm.ExpiresAt,
 		}
 	}
 

@@ -169,14 +169,24 @@ export interface PendingRequest {
 }
 
 // App types
-export interface App {
-  id: string;
-  name: string;
-  pubkey: string;
-  keys: string[];
-  permissions: string[];
-  last_used?: string;
-  created_at: string;
+/** One app's access to one key: GET /api/v1/keys/{id}/permissions. */
+export interface AppGrant {
+  user_pubkey: string;
+  methods: string[] | null;
+  allowed_kinds?: number[];
+  /** What the app called itself when it connected: a claim, not checked. */
+  app_name?: string;
+  app_url?: string;
+  /** The owner's own label. */
+  custom_name?: string;
+  created_at?: string;
+  last_used_at?: string;
+  expires_at?: string;
+}
+
+/** A grant together with the key it is on. */
+export interface ConnectedApp extends AppGrant {
+  key: Key;
 }
 
 // FROST types
