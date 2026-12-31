@@ -3,6 +3,7 @@ package signer
 import (
 	"context"
 	"errors"
+	"regexp"
 	"testing"
 	"time"
 
@@ -50,4 +51,20 @@ func TestGrantFor_EndsWithItsSignIn(t *testing.T) {
 	check("signed out", "stranger", storage.ErrNotAuthorized)
 	s.storage = sessionsDownStore{store}
 	check("store down", "page", nil)
+}
+
+// The refusal must start the "sign in again" of pages already open, on the live
+// @cloistr/ui (0.58.4) as well as on the next one: GRANT_GONE_MESSAGE in their
+// lib/signerReauth, copied here. The first only knows a final "unauthorized".
+func TestSignInEndedRefusal_StartsReauthOnOldAndNewPages(t *testing.T) {
+	for ui, known := range map[string]string{
+		"0.58.4": `(^|: )unauthorized$`,
+		"0.59.2": `(^|: )(unauthorized|this sign-in has ended, sign in again)$`,
+	} {
+		for _, got := range []string{SignInEndedRefusal, "Failed to sign event: " + SignInEndedRefusal} {
+			if !regexp.MustCompile(known).MatchString(got) {
+				t.Errorf("@cloistr/ui %s does not know %q", ui, got)
+			}
+		}
+	}
 }

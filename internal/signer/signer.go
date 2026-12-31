@@ -1073,8 +1073,9 @@ func (s *Signer) isMethodAllowed(perm *storage.Permission, method string) bool {
 }
 
 // SignInEndedRefusal is what a page of ours hears once the web sign-in that
-// connected it is over. Our apps match on it: do not change it.
-const SignInEndedRefusal = "this sign-in has ended, sign in again"
+// connected it is over. Our apps match on it, the older ones on the last word: do
+// not change it.
+const SignInEndedRefusal = "this sign-in has ended, sign in again: unauthorized"
 
 // grantFor returns the client's grant on a key. A grant made by a web sign-in is
 // good only while that sign-in lives, however it ended: sign-out, password
