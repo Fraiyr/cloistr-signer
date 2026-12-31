@@ -161,3 +161,44 @@ func TestListPermissions_WithoutEndedSignIns(t *testing.T) {
 		t.Errorf("listed (with sign-in?): %v", seen)
 	}
 }
+
+// Only a page that connects itself carries an address of ours and the length of
+// the sign-in, on whichever replica the key is. An app approved in the form is a
+// stranger's, though the form is on our own page; and a page cannot pass for the
+// form to outlive the sign-in.
+func TestConnect_FormIsNotOurPage(t *testing.T) {
+	for _, tc := range []struct {
+		name, origin, wantFrom string
+		form, bound            bool
+	}{
+		{name: "form", form: true, origin: "https://signer.cloistr.xyz"},
+		{name: "page that says by hand", origin: "https://tasks.cloistr.xyz", wantFrom: "tasks.cloistr.xyz", bound: true},
+	} {
+		for _, replica := range []string{"holds the key", "forwards"} {
+			t.Run(tc.name+", replica "+replica, func(t *testing.T) {
+				a, b, key, _, _ := twoReplicas(t)
+				h := a
+				if replica == "forwards" {
+					h = b
+				}
+				body, _ := json.Marshal(map[string]any{"uri": validNostrConnectURI(testClientPubkey, "wss://relay.cloistr.xyz", "Stranger"), "key_id": key.ID, "by_hand": true})
+				req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("Authorization", "Bearer "+makeSessionToken(t, h, testUserIDSess))
+				req.Header.Set("Origin", tc.origin)
+				rec := httptest.NewRecorder()
+				if tc.form {
+					h.handleNostrConnect(rec, req)
+				} else {
+					h.handleNostrConnectSession(rec, req)
+				}
+				perm, err := a.storage.GetPermission(t.Context(), key.Pubkey, testClientPubkey)
+				if err != nil {
+					t.Fatalf("%d %s: %v", rec.Code, rec.Body, err)
+				}
+				if perm.ApprovedFrom != tc.wantFrom || (perm.SessionID != "") != tc.bound {
+					t.Errorf("approved from %q, bound %v; want %q, %v", perm.ApprovedFrom, perm.SessionID != "", tc.wantFrom, tc.bound)
+				}
+			})
+		}
+	}
+}
