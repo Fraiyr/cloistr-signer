@@ -12,6 +12,8 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/pquerna/otp/totp"
 	"golang.org/x/crypto/bcrypt"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 )
 
 const (
@@ -194,6 +196,11 @@ func GenerateMFASecret(issuer, username string) (string, string, error) {
 
 // ValidateMFACode validates a TOTP code against a secret
 func ValidateMFACode(secret, code string) bool {
+	// An empty secret has codes anybody can compute, and a sealed one that could
+	// not be opened is no secret.
+	if secret == "" || crypto.IsBound(secret) {
+		return false
+	}
 	return totp.Validate(code, secret)
 }
 

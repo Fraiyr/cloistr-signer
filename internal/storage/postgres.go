@@ -21,6 +21,8 @@ import (
 // PostgresStorage implements Storage interface using PostgreSQL
 type PostgresStorage struct {
 	db *sql.DB
+
+	secrets *crypto.Encryptor // opens sealed secrets; see SetEncryptor
 }
 
 // NewPostgresStorage creates a new PostgreSQL storage backend
@@ -612,7 +614,7 @@ func (ps *PostgresStorage) GetKey(ctx context.Context, id string) (*Key, error) 
 		key.EncryptionMethod = encryptionMethod.String
 	}
 	if bunkerURI.Valid {
-		key.BunkerURI = bunkerURI.String
+		key.BunkerURI = OpenSecret(ps.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 	}
 	if upstreamPubkey.Valid {
 		key.UpstreamPubkey = upstreamPubkey.String
@@ -644,7 +646,7 @@ func (ps *PostgresStorage) GetKeyByPubkey(ctx context.Context, pubkey string) (*
 		key.EncryptionMethod = encryptionMethod.String
 	}
 	if bunkerURI.Valid {
-		key.BunkerURI = bunkerURI.String
+		key.BunkerURI = OpenSecret(ps.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 	}
 	if upstreamPubkey.Valid {
 		key.UpstreamPubkey = upstreamPubkey.String
@@ -676,7 +678,7 @@ func (ps *PostgresStorage) GetKeyByName(ctx context.Context, name string) (*Key,
 		key.EncryptionMethod = encryptionMethod.String
 	}
 	if bunkerURI.Valid {
-		key.BunkerURI = bunkerURI.String
+		key.BunkerURI = OpenSecret(ps.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 	}
 	if upstreamPubkey.Valid {
 		key.UpstreamPubkey = upstreamPubkey.String
@@ -708,7 +710,7 @@ func (ps *PostgresStorage) ListKeys(ctx context.Context, ownerID string) ([]*Key
 			key.EncryptedNsec = encryptedNsec.String
 		}
 		if bunkerURI.Valid {
-			key.BunkerURI = bunkerURI.String
+			key.BunkerURI = OpenSecret(ps.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 		}
 		if upstreamPubkey.Valid {
 			key.UpstreamPubkey = upstreamPubkey.String
@@ -747,7 +749,7 @@ func (ps *PostgresStorage) ListAllKeys(ctx context.Context) ([]*Key, error) {
 			key.EncryptedNsec = encryptedNsec.String
 		}
 		if bunkerURI.Valid {
-			key.BunkerURI = bunkerURI.String
+			key.BunkerURI = OpenSecret(ps.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 		}
 		if upstreamPubkey.Valid {
 			key.UpstreamPubkey = upstreamPubkey.String
@@ -1179,7 +1181,7 @@ func (ps *PostgresStorage) GetSession(ctx context.Context, id string) (*Session,
 		return nil, err
 	}
 	if vaultToken.Valid {
-		session.VaultToken = vaultToken.String
+		session.VaultToken = OpenSecret(ps.secrets, SecretAppSession, session.ID, vaultToken.String)
 	}
 	return session, nil
 }
@@ -1198,7 +1200,7 @@ func (ps *PostgresStorage) GetSessionByClient(ctx context.Context, keyID, client
 		return nil, err
 	}
 	if vaultToken.Valid {
-		session.VaultToken = vaultToken.String
+		session.VaultToken = OpenSecret(ps.secrets, SecretAppSession, session.ID, vaultToken.String)
 	}
 	return session, nil
 }
@@ -1661,7 +1663,7 @@ func (ps *PostgresStorage) scanUser(row *sql.Row) (*User, error) {
 		user.Pubkey = pubkey.String
 	}
 	if mfaSecret.Valid {
-		user.MFASecret = mfaSecret.String
+		user.MFASecret = OpenSecret(ps.secrets, SecretMFA, user.ID, mfaSecret.String)
 	}
 	if lastLoginIP.Valid {
 		user.LastLoginIP = lastLoginIP.String
@@ -1702,7 +1704,7 @@ func (ps *PostgresStorage) ListUsers(ctx context.Context) ([]*User, error) {
 			user.Pubkey = pubkey.String
 		}
 		if mfaSecret.Valid {
-			user.MFASecret = mfaSecret.String
+			user.MFASecret = OpenSecret(ps.secrets, SecretMFA, user.ID, mfaSecret.String)
 		}
 		if lastLoginIP.Valid {
 			user.LastLoginIP = lastLoginIP.String
@@ -1912,7 +1914,7 @@ func (ps *PostgresStorage) GetUserSession(ctx context.Context, id string) (*User
 		session.Token = tokenHash.String
 	}
 	if vaultToken.Valid {
-		session.VaultToken = vaultToken.String
+		session.VaultToken = OpenSecret(ps.secrets, SecretWebSession, session.ID, vaultToken.String)
 	}
 	if userAgent.Valid {
 		session.UserAgent = userAgent.String
@@ -1954,7 +1956,7 @@ func (ps *PostgresStorage) ListUserSessions(ctx context.Context, userID string) 
 			session.Token = tokenHash.String
 		}
 		if vaultToken.Valid {
-			session.VaultToken = vaultToken.String
+			session.VaultToken = OpenSecret(ps.secrets, SecretWebSession, session.ID, vaultToken.String)
 		}
 		if userAgent.Valid {
 			session.UserAgent = userAgent.String
@@ -1996,7 +1998,7 @@ func (ps *PostgresStorage) GetLatestUserSessionWithVaultToken(ctx context.Contex
 		session.Token = tokenHash.String
 	}
 	if vaultToken.Valid {
-		session.VaultToken = vaultToken.String
+		session.VaultToken = OpenSecret(ps.secrets, SecretWebSession, session.ID, vaultToken.String)
 	}
 	if userAgent.Valid {
 		session.UserAgent = userAgent.String
@@ -2044,13 +2046,13 @@ func (ps *PostgresStorage) UpdateUserSessionVaultToken(ctx context.Context, id, 
 
 func (ps *PostgresStorage) SetUserSessionVaultLeaseEnd(ctx context.Context, id, vaultToken string, end time.Time) error {
 	_, err := ps.db.ExecContext(ctx, `
-		UPDATE signer_web_sessions SET vault_token_lease_end = $1 WHERE id = $2 AND vault_token = $3`, end, id, vaultToken)
+		UPDATE signer_web_sessions SET vault_token_lease_end = $1 WHERE id = $2 AND vault_token = $3`, end, id, ps.storedVaultToken(ctx, id, vaultToken))
 	return err
 }
 
 func (ps *PostgresStorage) MarkUserSessionVaultDead(ctx context.Context, id, vaultToken string) error {
 	_, err := ps.db.ExecContext(ctx, `
-		UPDATE signer_web_sessions SET vault_token_dead_at = NOW() WHERE id = $1 AND vault_token = $2`, id, vaultToken)
+		UPDATE signer_web_sessions SET vault_token_dead_at = NOW() WHERE id = $1 AND vault_token = $2`, id, ps.storedVaultToken(ctx, id, vaultToken))
 	return err
 }
 
@@ -2645,7 +2647,7 @@ func (ps *PostgresStorage) GetFrostShare(ctx context.Context, id string) (*Frost
 		share.HolderPubkey = holderPubkey.String
 	}
 	if holderBunkerURI.Valid {
-		share.HolderBunkerURI = holderBunkerURI.String
+		share.HolderBunkerURI = OpenSecret(ps.secrets, SecretShareHolder, share.ID, holderBunkerURI.String)
 	}
 	return share, nil
 }
@@ -2668,7 +2670,7 @@ func (ps *PostgresStorage) GetFrostShareByKeyAndIndex(ctx context.Context, keyID
 		share.HolderPubkey = holderPubkey.String
 	}
 	if holderBunkerURI.Valid {
-		share.HolderBunkerURI = holderBunkerURI.String
+		share.HolderBunkerURI = OpenSecret(ps.secrets, SecretShareHolder, share.ID, holderBunkerURI.String)
 	}
 	return share, nil
 }
@@ -2694,7 +2696,7 @@ func (ps *PostgresStorage) ListFrostShares(ctx context.Context, keyID string) ([
 			share.HolderPubkey = holderPubkey.String
 		}
 		if holderBunkerURI.Valid {
-			share.HolderBunkerURI = holderBunkerURI.String
+			share.HolderBunkerURI = OpenSecret(ps.secrets, SecretShareHolder, share.ID, holderBunkerURI.String)
 		}
 		shares = append(shares, share)
 	}
@@ -2722,7 +2724,7 @@ func (ps *PostgresStorage) ListLocalFrostShares(ctx context.Context, keyID strin
 			share.HolderPubkey = holderPubkey.String
 		}
 		if holderBunkerURI.Valid {
-			share.HolderBunkerURI = holderBunkerURI.String
+			share.HolderBunkerURI = OpenSecret(ps.secrets, SecretShareHolder, share.ID, holderBunkerURI.String)
 		}
 		shares = append(shares, share)
 	}

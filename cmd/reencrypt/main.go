@@ -41,6 +41,20 @@
 // the old key): every value moves back. Keep the old key until step 5 is
 // confirmed.
 //
+// Set CACHE_URL too: the sessions in the cache hold sealed Vault tokens. Without
+// it, after a key change or on the way back, people's stored keys stay locked
+// until their next sign-in.
+//
+// Going back to a signer that cannot read sealed secrets ("enc2:"), in this
+// order, or the next write seals again and two-factor is locked out:
+//
+//  1. Roll to the release that reads both forms and writes the readable one; wait
+//     until no replica of a later one is left.
+//  2. With OLD_ENCRYPTION_KEY the key in use: -open-secrets, then -open-secrets
+//     -apply, then -open-secrets again. Required: old_key=0 and undecryptable=0
+//     everywhere. That signer may go on running.
+//  3. Roll to the older release.
+//
 // What it touches and what it leaves alone: see package internal/reencrypt.
 package main
 
@@ -61,15 +75,18 @@ import (
 
 func main() {
 	apply := flag.Bool("apply", false, "write the re-encrypted values (default: dry run, writes nothing)")
+	openSecrets := flag.Bool("open-secrets", false, "instead: write the sealed secrets readable again, for a signer that cannot read them (needs OLD_ENCRYPTION_KEY only)")
 	flag.Parse()
 
 	oldKey, err := keyFromEnv("OLD_ENCRYPTION_KEY")
 	if err != nil {
 		fail(err)
 	}
-	newKey, err := keyFromEnv("NEW_ENCRYPTION_KEY")
-	if err != nil {
-		fail(err)
+	var newKey *crypto.Encryptor
+	if !*openSecrets {
+		if newKey, err = keyFromEnv("NEW_ENCRYPTION_KEY"); err != nil {
+			fail(err)
+		}
 	}
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
@@ -83,12 +100,42 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
-	rep, err := reencrypt.Run(ctx, db, oldKey, newKey, !*apply)
-	if rep != nil {
-		fmt.Print(rep.String())
+	cacheURL := os.Getenv("CACHE_URL")
+	steps := []func(dryRun bool) (*reencrypt.Report, error){
+		func(dryRun bool) (*reencrypt.Report, error) {
+			if *openSecrets {
+				return reencrypt.OpenSecrets(ctx, db, oldKey, dryRun)
+			}
+			return reencrypt.Run(ctx, db, oldKey, newKey, dryRun)
+		},
+		func(dryRun bool) (*reencrypt.Report, error) {
+			switch {
+			case cacheURL == "":
+				fmt.Println("CACHE_URL is not set: the sessions in a cache were NOT looked at")
+				return nil, nil
+			case *openSecrets:
+				return reencrypt.OpenCache(ctx, cacheURL, oldKey, dryRun)
+			}
+			return reencrypt.RunCache(ctx, cacheURL, oldKey, newKey, dryRun)
+		},
 	}
-	if err != nil {
-		fail(err)
+	run := func(dryRun bool) {
+		for _, step := range steps {
+			rep, err := step(dryRun)
+			if rep != nil {
+				fmt.Print(rep.String())
+			}
+			if err == nil && rep != nil && *apply && rep.Blocked() {
+				err = reencrypt.ErrBlocked
+			}
+			if err != nil {
+				fail(err)
+			}
+		}
+	}
+	run(true) // both, before either is written
+	if *apply {
+		run(false)
 	}
 }
 

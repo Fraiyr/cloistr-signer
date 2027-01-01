@@ -51,13 +51,21 @@ func NewEncryptor(hexKey string) (*Encryptor, error) {
 	return &Encryptor{gcm: gcm}, nil
 }
 
+func (e *Encryptor) nonce() ([]byte, error) {
+	nonce := make([]byte, e.gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, fmt.Errorf("failed to generate nonce: %w", err)
+	}
+	return nonce, nil
+}
+
 // Encrypt encrypts plaintext using AES-256-GCM.
 // Returns base64-encoded ciphertext with "enc:" prefix.
 func (e *Encryptor) Encrypt(plaintext string) (string, error) {
 	// Generate random nonce
-	nonce := make([]byte, e.gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", fmt.Errorf("failed to generate nonce: %w", err)
+	nonce, err := e.nonce()
+	if err != nil {
+		return "", err
 	}
 
 	// Encrypt and append nonce to ciphertext

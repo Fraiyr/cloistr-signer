@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 	_ "modernc.org/sqlite"
 )
 
@@ -20,6 +21,8 @@ type SQLiteStorage struct {
 	db       *sql.DB
 	path     string // database file; the upgrade backup is written beside it
 	backedUp bool   // this process already took its pre-upgrade backup
+
+	secrets *crypto.Encryptor // opens sealed secrets; see SetEncryptor
 }
 
 // schemaBusyRetryFor bounds how long startup waits out another process that
@@ -1019,7 +1022,7 @@ func (ss *SQLiteStorage) GetKey(ctx context.Context, id string) (*Key, error) {
 		key.EncryptionMethod = "local"
 	}
 	if bunkerURI.Valid {
-		key.BunkerURI = bunkerURI.String
+		key.BunkerURI = OpenSecret(ss.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 	}
 	if upstreamPubkey.Valid {
 		key.UpstreamPubkey = upstreamPubkey.String
@@ -1073,7 +1076,7 @@ func (ss *SQLiteStorage) GetKeyByPubkey(ctx context.Context, pubkey string) (*Ke
 		key.EncryptionMethod = "local"
 	}
 	if bunkerURI.Valid {
-		key.BunkerURI = bunkerURI.String
+		key.BunkerURI = OpenSecret(ss.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 	}
 	if upstreamPubkey.Valid {
 		key.UpstreamPubkey = upstreamPubkey.String
@@ -1127,7 +1130,7 @@ func (ss *SQLiteStorage) GetKeyByName(ctx context.Context, name string) (*Key, e
 		key.EncryptionMethod = "local"
 	}
 	if bunkerURI.Valid {
-		key.BunkerURI = bunkerURI.String
+		key.BunkerURI = OpenSecret(ss.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 	}
 	if upstreamPubkey.Valid {
 		key.UpstreamPubkey = upstreamPubkey.String
@@ -1200,7 +1203,7 @@ func (ss *SQLiteStorage) scanKeys(rows *sql.Rows) ([]*Key, error) {
 			key.EncryptionMethod = "local"
 		}
 		if bunkerURI.Valid {
-			key.BunkerURI = bunkerURI.String
+			key.BunkerURI = OpenSecret(ss.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 		}
 		if upstreamPubkey.Valid {
 			key.UpstreamPubkey = upstreamPubkey.String
@@ -1677,7 +1680,7 @@ func (ss *SQLiteStorage) GetUserSession(ctx context.Context, id string) (*UserSe
 	}
 
 	if vaultToken.Valid {
-		session.VaultToken = vaultToken.String
+		session.VaultToken = OpenSecret(ss.secrets, SecretWebSession, session.ID, vaultToken.String)
 	}
 	session.RememberDevice = rememberDevice != 0
 	if lastActivity.Valid {
@@ -1729,7 +1732,7 @@ func (ss *SQLiteStorage) ListUserSessions(ctx context.Context, userID string) ([
 		}
 
 		if vaultToken.Valid {
-			session.VaultToken = vaultToken.String
+			session.VaultToken = OpenSecret(ss.secrets, SecretWebSession, session.ID, vaultToken.String)
 		}
 		session.RememberDevice = rememberDevice != 0
 		if lastActivity.Valid {
@@ -1777,7 +1780,7 @@ func (ss *SQLiteStorage) GetLatestUserSessionWithVaultToken(ctx context.Context,
 	}
 
 	if vaultToken.Valid {
-		session.VaultToken = vaultToken.String
+		session.VaultToken = OpenSecret(ss.secrets, SecretWebSession, session.ID, vaultToken.String)
 	}
 	session.RememberDevice = rememberDevice != 0
 	if lastActivity.Valid {
@@ -1853,7 +1856,7 @@ func (ss *SQLiteStorage) GetUser(ctx context.Context, id string) (*User, error) 
 	}
 	user.MFAEnabled = mfaEnabled != 0
 	if mfaSecret.Valid {
-		user.MFASecret = mfaSecret.String
+		user.MFASecret = OpenSecret(ss.secrets, SecretMFA, user.ID, mfaSecret.String)
 	}
 	if backupCodes.Valid {
 		json.Unmarshal([]byte(backupCodes.String), &user.BackupCodes)
@@ -1901,7 +1904,7 @@ func (ss *SQLiteStorage) GetUserByUsername(ctx context.Context, username string)
 	}
 	user.MFAEnabled = mfaEnabled != 0
 	if mfaSecret.Valid {
-		user.MFASecret = mfaSecret.String
+		user.MFASecret = OpenSecret(ss.secrets, SecretMFA, user.ID, mfaSecret.String)
 	}
 	if backupCodes.Valid {
 		json.Unmarshal([]byte(backupCodes.String), &user.BackupCodes)
@@ -1952,7 +1955,7 @@ func (ss *SQLiteStorage) ListUsers(ctx context.Context) ([]*User, error) {
 		}
 		user.MFAEnabled = mfaEnabled != 0
 		if mfaSecret.Valid {
-			user.MFASecret = mfaSecret.String
+			user.MFASecret = OpenSecret(ss.secrets, SecretMFA, user.ID, mfaSecret.String)
 		}
 		if backupCodes.Valid {
 			json.Unmarshal([]byte(backupCodes.String), &user.BackupCodes)
@@ -2607,7 +2610,7 @@ func (ss *SQLiteStorage) GetFrostShare(ctx context.Context, id string) (*FrostSh
 		share.HolderPubkey = holderPubkey.String
 	}
 	if holderBunkerURI.Valid {
-		share.HolderBunkerURI = holderBunkerURI.String
+		share.HolderBunkerURI = OpenSecret(ss.secrets, SecretShareHolder, share.ID, holderBunkerURI.String)
 	}
 	share.IsLocal = isLocal != 0
 	if createdAt.Valid {
@@ -2638,7 +2641,7 @@ func (ss *SQLiteStorage) GetFrostShareByKeyAndIndex(ctx context.Context, keyID s
 		share.HolderPubkey = holderPubkey.String
 	}
 	if holderBunkerURI.Valid {
-		share.HolderBunkerURI = holderBunkerURI.String
+		share.HolderBunkerURI = OpenSecret(ss.secrets, SecretShareHolder, share.ID, holderBunkerURI.String)
 	}
 	share.IsLocal = isLocal != 0
 	if createdAt.Valid {
@@ -2688,7 +2691,7 @@ func (ss *SQLiteStorage) scanFrostShares(rows *sql.Rows) ([]*FrostShare, error) 
 			share.HolderPubkey = holderPubkey.String
 		}
 		if holderBunkerURI.Valid {
-			share.HolderBunkerURI = holderBunkerURI.String
+			share.HolderBunkerURI = OpenSecret(ss.secrets, SecretShareHolder, share.ID, holderBunkerURI.String)
 		}
 		share.IsLocal = isLocal != 0
 		if createdAt.Valid {
@@ -2911,7 +2914,7 @@ func (ss *SQLiteStorage) GetSession(ctx context.Context, id string) (*Session, e
 		session.ExpiresAt = parseTime(expiresAt.String)
 	}
 	if vaultToken.Valid {
-		session.VaultToken = vaultToken.String
+		session.VaultToken = OpenSecret(ss.secrets, SecretAppSession, session.ID, vaultToken.String)
 	}
 
 	if time.Now().After(session.ExpiresAt) {
@@ -2947,7 +2950,7 @@ func (ss *SQLiteStorage) GetSessionByClient(ctx context.Context, keyID, clientPu
 		session.ExpiresAt = parseTime(expiresAt.String)
 	}
 	if vaultToken.Valid {
-		session.VaultToken = vaultToken.String
+		session.VaultToken = OpenSecret(ss.secrets, SecretAppSession, session.ID, vaultToken.String)
 	}
 
 	return session, nil
@@ -3231,7 +3234,7 @@ func (ss *SQLiteStorage) GetUserByEmail(ctx context.Context, email string) (*Use
 	}
 	user.MFAEnabled = mfaEnabled != 0
 	if mfaSecret.Valid {
-		user.MFASecret = mfaSecret.String
+		user.MFASecret = OpenSecret(ss.secrets, SecretMFA, user.ID, mfaSecret.String)
 	}
 	if backupCodes.Valid {
 		json.Unmarshal([]byte(backupCodes.String), &user.BackupCodes)
@@ -3281,13 +3284,13 @@ func (ss *SQLiteStorage) UpdateUserSessionVaultToken(ctx context.Context, id, va
 
 func (ss *SQLiteStorage) SetUserSessionVaultLeaseEnd(ctx context.Context, id, vaultToken string, end time.Time) error {
 	_, err := ss.db.ExecContext(ctx, `
-		UPDATE signer_web_sessions SET vault_token_lease_end = ? WHERE id = ? AND vault_token = ?`, formatTime(end), id, vaultToken)
+		UPDATE signer_web_sessions SET vault_token_lease_end = ? WHERE id = ? AND vault_token = ?`, formatTime(end), id, ss.storedVaultToken(ctx, id, vaultToken))
 	return err
 }
 
 func (ss *SQLiteStorage) MarkUserSessionVaultDead(ctx context.Context, id, vaultToken string) error {
 	_, err := ss.db.ExecContext(ctx, `
-		UPDATE signer_web_sessions SET vault_token_dead_at = ? WHERE id = ? AND vault_token = ?`, formatTime(time.Now()), id, vaultToken)
+		UPDATE signer_web_sessions SET vault_token_dead_at = ? WHERE id = ? AND vault_token = ?`, formatTime(time.Now()), id, ss.storedVaultToken(ctx, id, vaultToken))
 	return err
 }
 

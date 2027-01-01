@@ -22,6 +22,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -37,6 +38,22 @@ const (
 type Store struct {
 	storage.Storage // underlying store; all non-session methods delegate here
 	rdb             *redis.Client
+	secrets         *crypto.Encryptor // opens sealed Vault tokens; see SetEncryptor
+}
+
+// SetEncryptor lets this store and the one below it read sealed secrets.
+func (s *Store) SetEncryptor(enc *crypto.Encryptor) {
+	s.secrets = enc
+	if below, ok := s.Storage.(storage.SecretHolder); ok {
+		below.SetEncryptor(enc)
+	}
+}
+
+// session returns a record's session, its Vault token readable.
+func (s *Store) session(r sessionRecord) *storage.UserSession {
+	sess := r.toSession()
+	sess.VaultToken = storage.OpenSecret(s.secrets, storage.SecretWebSession, r.ID, r.VaultToken)
+	return sess
 }
 
 // New wraps underlying so that user sessions are stored in Dragonfly/Redis at
@@ -157,7 +174,7 @@ func (s *Store) GetUserSession(ctx context.Context, id string) (*storage.UserSes
 	if time.Now().After(r.ExpiresAt) {
 		return nil, storage.ErrSessionNotFound
 	}
-	return r.toSession(), nil
+	return s.session(r), nil
 }
 
 func (s *Store) ListUserSessions(ctx context.Context, userID string) ([]*storage.UserSession, error) {
@@ -196,7 +213,7 @@ func (s *Store) ListUserSessions(ctx context.Context, userID string) ([]*storage
 				stale = append(stale, id)
 				continue
 			}
-			sessions = append(sessions, r.toSession())
+			sessions = append(sessions, s.session(r))
 		}
 	}
 	if len(stale) > 0 {
@@ -297,7 +314,7 @@ func (s *Store) getRaw(ctx context.Context, id string) (*storage.UserSession, er
 	if err := json.Unmarshal(data, &r); err != nil {
 		return nil, fmt.Errorf("unmarshal session: %w", err)
 	}
-	return r.toSession(), nil
+	return s.session(r), nil
 }
 
 func (s *Store) UpdateUserSessionActivity(ctx context.Context, id string) error {
