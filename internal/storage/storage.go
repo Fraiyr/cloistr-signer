@@ -1758,16 +1758,27 @@ func (m *MemoryStorage) DeleteUser(ctx context.Context, id string) error {
 		return ErrUserNotFound
 	}
 
+	gone := map[string]bool{} // ids and pubkeys of the keys
 	for _, k := range m.frostKeys {
 		if k.OwnerID == id {
+			gone[k.ID], gone[k.Pubkey] = true, true
 			_ = m.deleteFrostKeyLocked(k.ID)
 		}
 	}
 	for _, k := range m.keys {
 		if k.OwnerID == id {
+			gone[k.ID], gone[k.Pubkey] = true, true
 			_ = m.deleteKeyLocked(k.ID)
 		}
 	}
+	maps.DeleteFunc(m.sessions, func(_ string, s *Session) bool { return gone[s.KeyID] })
+	maps.DeleteFunc(m.bunkerSecrets, func(_ string, s *BunkerSecret) bool { return gone[s.KeyPubkey] })
+	maps.DeleteFunc(m.pendingRequests, func(_ string, r *PendingRequest) bool { return gone[r.KeyPubkey] })
+	maps.DeleteFunc(m.tokens, func(_ string, k *Token) bool { return gone[k.KeyID] })
+	for k := range gone {
+		delete(m.permissions, k)
+	}
+	delete(m.settings, RecoveryOptOutPrefix+id)
 	delete(m.users, id)
 	delete(m.usersByUsername, user.Username)
 	if user.Email != "" {
@@ -2986,17 +2997,31 @@ func (m *MemoryStorage) CompleteFrostMigration(ctx context.Context, share *Frost
 	return nil
 }
 
+// RecoveryOptOutPrefix, with an account's ID, names its setting "no recovery by key".
+const RecoveryOptOutPrefix = "recovery_nsec_disabled:"
+
 // deleteUserTx deletes an account and its keys in one transaction and reports
 // whether the account was there. With commit false it only proves that the
-// deletion works. ph is the placeholder of the database.
-func deleteUserTx(ctx context.Context, db *sql.DB, id, ph string, commit bool) (found bool, err error) {
+// deletion works. ph is the placeholder of the database, in
+// a form that may repeat; sessionsTable is where it keeps the apps' sessions.
+func deleteUserTx(ctx context.Context, db *sql.DB, id, ph, sessionsTable string, commit bool) (found bool, err error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// What names a key without a foreign key goes before the keys: some of it
+	// holds the key's id, some its pubkey.
+	owned := `(SELECT id FROM signer_keys WHERE owner_id = ` + ph + ` UNION SELECT pubkey FROM signer_keys WHERE owner_id = ` + ph +
+		` UNION SELECT id FROM signer_frost_keys WHERE owner_id = ` + ph + ` UNION SELECT pubkey FROM signer_frost_keys WHERE owner_id = ` + ph + `)`
 	var rows int64
 	for _, q := range []string{
+		`DELETE FROM ` + sessionsTable + ` WHERE key_id IN ` + owned,
+		`DELETE FROM signer_bunker_secrets WHERE key_pubkey IN ` + owned,
+		`DELETE FROM signer_pending_requests WHERE key_pubkey IN ` + owned,
+		`DELETE FROM signer_tokens WHERE key_id IN ` + owned,
+		`DELETE FROM signer_permissions WHERE key_id IN ` + owned,
+		`DELETE FROM signer_settings WHERE key = '` + RecoveryOptOutPrefix + `' || CAST(` + ph + ` AS TEXT)`,
 		`DELETE FROM signer_frost_keys WHERE owner_id = ` + ph, // no cascade; the shares have one
 		`DELETE FROM signer_keys WHERE owner_id = ` + ph,
 		`DELETE FROM signer_web_accounts WHERE id = ` + ph,

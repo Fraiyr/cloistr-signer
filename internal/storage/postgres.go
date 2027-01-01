@@ -1784,7 +1784,7 @@ func (ps *PostgresStorage) updateUserRow(ctx context.Context, query string, args
 }
 
 func (ps *PostgresStorage) DeleteUser(ctx context.Context, id string) error {
-	found, err := deleteUserTx(ctx, ps.db, id, "$1", true)
+	found, err := deleteUserTx(ctx, ps.db, id, "$1", "signer_sessions", true)
 	if err == nil && !found {
 		return ErrUserNotFound
 	}
@@ -1792,7 +1792,7 @@ func (ps *PostgresStorage) DeleteUser(ctx context.Context, id string) error {
 }
 
 func (ps *PostgresStorage) CheckDeleteUser(ctx context.Context, id string) error {
-	_, err := deleteUserTx(ctx, ps.db, id, "$1", false)
+	_, err := deleteUserTx(ctx, ps.db, id, "$1", "signer_sessions", false)
 	return err
 }
 

@@ -557,7 +557,7 @@ func verifyRecoveryProof(signedEvent, challenge string) (string, error) {
 // same fail-open behaviour on a read error (absent == enabled), which matches the
 // default every existing account already has.
 func recoveryOptOutKey(userID string) string {
-	return "recovery_nsec_disabled:" + userID
+	return storage.RecoveryOptOutPrefix + userID
 }
 
 // recoveryDisabled reports whether the account has opted out of nsec recovery.

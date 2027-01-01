@@ -2037,12 +2037,12 @@ func (ss *SQLiteStorage) updateUserRow(ctx context.Context, query string, args .
 }
 
 func (ss *SQLiteStorage) DeleteUser(ctx context.Context, id string) error {
-	_, err := deleteUserTx(ctx, ss.db, id, "?", true)
+	_, err := deleteUserTx(ctx, ss.db, id, "?1", "signer_nip46_sessions", true)
 	return err
 }
 
 func (ss *SQLiteStorage) CheckDeleteUser(ctx context.Context, id string) error {
-	_, err := deleteUserTx(ctx, ss.db, id, "?", false)
+	_, err := deleteUserTx(ctx, ss.db, id, "?1", "signer_nip46_sessions", false)
 	return err
 }
 
