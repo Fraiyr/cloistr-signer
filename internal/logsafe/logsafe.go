@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"regexp"
 
 	shared "git.aegis-hq.xyz/coldforge/cloistr-common/logsafe"
 	"github.com/redis/go-redis/v9"
@@ -16,9 +17,29 @@ import (
 // is called, and the tag that names a page.
 var never = []string{"app", "app_name", "cred_name", "d_tag", "tags"}
 
+// vaultTokens are key store tokens anywhere in a line; the shared handler knows
+// them only behind a word like "token". It has shortened some parts already,
+// hence the dots. In JSON a line break before the old form is an escaped letter.
+var (
+	vaultTokens    = regexp.MustCompile(`hv[sbr]\.[A-Za-z0-9_.-]+`)
+	oldVaultTokens = regexp.MustCompile(`(\b|\\[nrt])s\.([A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]+\.\.\.[A-Za-z0-9_-]*)`)
+)
+
+// noVaultTokens cleans finished lines: slog writes each with a single call.
+type noVaultTokens struct{ w io.Writer }
+
+func (n noVaultTokens) Write(line []byte) (int, error) {
+	clean := vaultTokens.ReplaceAll(line, []byte("<token>"))
+	clean = oldVaultTokens.ReplaceAll(clean, []byte("${1}<token>"))
+	if _, err := n.w.Write(clean); err != nil {
+		return 0, err
+	}
+	return len(line), nil
+}
+
 // New returns the logger production uses.
 func New(w io.Writer, level slog.Leveler) *slog.Logger {
-	return slog.New(shared.New(w, level, never...))
+	return slog.New(shared.New(noVaultTokens{w}, level, never...))
 }
 
 // Install makes it the default at the level LOG_LEVEL names. The standard

@@ -332,7 +332,7 @@ func (d *DistributedDKG) handleDKGCommit(senderPubkey string, payload json.RawMe
 		return
 	}
 	if state.Session.Participants[commit.Index-1] != senderPubkey {
-		slog.Warn("commitment index mismatch", "claimed", commit.Index, "sender", shorten.To(senderPubkey, 8))
+		slog.Warn("commitment index mismatch", "claimed", commit.Index, "from", shorten.To(senderPubkey, 8))
 		return
 	}
 

@@ -366,7 +366,7 @@ func (r *RemoteSigner) handleSignRequest(senderPubkey string, payload json.RawMe
 	}
 
 	if !r.holdsShare(ctx, req.FrostKeyID, senderPubkey) {
-		slog.Warn("sign request refused: sender is not a recorded share holder", "key_id", req.FrostKeyID, "sender", senderPubkey)
+		slog.Warn("sign request refused: sender is not a recorded share holder", "key_id", req.FrostKeyID, "from", senderPubkey)
 		return
 	}
 

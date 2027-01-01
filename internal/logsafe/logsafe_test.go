@@ -3,6 +3,8 @@ package logsafe
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"log"
 	"log/slog"
 	"strings"
@@ -26,6 +28,30 @@ func TestNew(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Errorf("%q is missing, and a fault cannot be traced: %s", want, s)
 		}
+	}
+}
+
+// A key store token is hidden wherever it stands, not only behind "token".
+func TestNew_VaultTokens(t *testing.T) {
+	const rest = "CAESIJabcdefghijklmnopqrstuvwxyz0123-_xyz"
+	for _, tok := range []string{"hvs." + rest, "hvb." + rest, "hvr." + rest, "s." + rest, "hvs.CAESI0123456789abcdef0123456789zzTAIL", "s.CAESI0123456789abcdef0123456789zzTAIL"} {
+		for _, text := range []string{"bad " + tok + " refused", "bad\n" + tok + "\nrefused", "bad (" + tok + ") refused", strings.Repeat("x ", 140) + tok} {
+			var buf bytes.Buffer
+			l := New(&buf, slog.LevelInfo)
+			l.Info(text, "detail", text, "error", errors.New(text), slog.Group("g", "why", text))
+			s := buf.String()
+			if strings.Contains(s, "CAES") || strings.Contains(s, "TAIL") {
+				t.Errorf("%q shows through: %s", tok[:4], s)
+			}
+			if !json.Valid(buf.Bytes()) || (strings.HasSuffix(text, "refused") && strings.Count(s, "refused") != 4) {
+				t.Errorf("the rest of the line must stay readable: %s", s)
+			}
+		}
+	}
+	var buf bytes.Buffer
+	New(&buf, slog.LevelInfo).Info("keys.restored at relays.example", "relay_host", "wss://s.example.com")
+	if s := buf.String(); strings.Contains(s, "<token>") {
+		t.Errorf("no token in it: %s", s)
 	}
 }
 
