@@ -1,7 +1,7 @@
 import { Outlet, Link, useLocation } from 'react-router-dom';
 import { Header, Footer, LoginModal, ThemeToggle } from '@cloistr/ui/components';
 import { useSignerAuth } from '../hooks/useSignerAuth';
-import { useNostrProfile } from '../hooks/useNostrProfile';
+import { profileRelays, useNostrProfile } from '../hooks/useNostrProfile';
 import { useFrostCosignListener } from '../hooks/useFrostCosignListener';
 import { FrostCosignApprovalModal } from './FrostCosignApprovalModal';
 import { useQuery } from '@tanstack/react-query';
@@ -37,11 +37,7 @@ export function Layout() {
   });
   // Look up the user's kind:0 profile so the Header can show their real
   // NIP-05 (e.g. fraiyr@cloistr.xyz) instead of the signer-internal address.
-  const primaryKey = (keys ?? []).find((k) => k.is_primary);
-  const profileRelays = primaryKey?.relays?.length
-    ? primaryKey.relays
-    : ['wss://relay.damus.io', 'wss://nos.lol'];
-  const profile = useNostrProfile(user?.pubkey, profileRelays);
+  const profile = useNostrProfile(user?.pubkey, profileRelays(keys));
 
   const frostRelays = Array.from(
     new Set(

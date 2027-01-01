@@ -10,7 +10,19 @@ export interface NostrProfile {
   picture?: string;
 }
 
-const DEFAULT_RELAYS = ['wss://relay.damus.io', 'wss://relay.nostr.band', 'wss://nos.lol'];
+/**
+ * Where to ask for the profile: the relays the person set on their main key, or
+ * else our own relay only. A relay learns the key and the internet address of
+ * whoever asks, so nobody else is asked unasked. Before the keys are known:
+ * nobody.
+ */
+export function profileRelays(keys: { is_primary?: boolean; relays?: string[] }[] | undefined): string[] {
+  if (!keys) return [];
+  const chosen = keys.find((k) => k.is_primary)?.relays;
+  if (chosen?.length) return chosen;
+  const config = (globalThis as { __CLOISTR_CONFIG__?: Record<string, string> }).__CLOISTR_CONFIG__;
+  return [config?.relayUrl || 'wss://relay.cloistr.xyz'];
+}
 
 // Module-level cache: pubkey -> parsed profile. Survives re-renders and
 // component remounts so we never re-fetch a profile we already have.
@@ -21,7 +33,7 @@ const profileCache = new Map<string, NostrProfile>();
  *
  * Returns the parsed content (nip05, name, picture) or null while loading.
  * The result is cached per pubkey so repeated calls with the same key
- * don't open new subscriptions.
+ * don't open new subscriptions. With no relays nobody is asked.
  */
 export function useNostrProfile(
   pubkey: string | undefined,
@@ -42,15 +54,15 @@ export function useNostrProfile(
       return;
     }
 
+    if (relays.length === 0) return;
+
     const pool = new SimplePool();
     poolRef.current = pool;
-
-    const effectiveRelays = relays.length > 0 ? relays : DEFAULT_RELAYS;
 
     // Subscribe for kind:0 authored by this pubkey. We only need the most
     // recent one (limit: 1), and we close the sub after the first EOSE.
     const sub = pool.subscribeMany(
-      effectiveRelays,
+      relays,
       [{ kinds: [0], authors: [pubkey], limit: 1 }] as any,
       {
         onevent(event) {
