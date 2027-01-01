@@ -305,6 +305,9 @@ func (h *Handler) handleFrostMigrateBFinalize(w http.ResponseWriter, r *http.Req
 	}
 
 	encryptedSignerShare, err := enc.EncryptBytes(pSigner.Encode())
+	if h.vaultTokenEnded(w, err, claims.UserID) {
+		return
+	}
 	if err != nil {
 		slog.Error("migrate B: encrypt signer share failed", "error", err)
 		h.errorResponse(w, http.StatusInternalServerError, "failed to encrypt signer share")
@@ -323,6 +326,9 @@ func (h *Handler) handleFrostMigrateBFinalize(w http.ResponseWriter, r *http.Req
 	// "not recoverable via phrase" without breaking the P3e-b
 	// recovery endpoint's NOT NULL contract.
 	encryptedUserSharePlaceholder, err := enc.EncryptBytes([]byte{})
+	if h.vaultTokenEnded(w, err, claims.UserID) {
+		return
+	}
 	if err != nil {
 		h.errorResponse(w, http.StatusInternalServerError, "failed to encrypt placeholder")
 		return

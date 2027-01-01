@@ -89,16 +89,27 @@ func (a *frostEncryptorAdapter) Decrypt(ciphertext []byte) ([]byte, error) {
 // `vault error (status 403): ...`, formatted by the client wrappers in
 // internal/vault/vault.go. String match is sufficient — the wrapper is the
 // only source of that text.
-// passwordNeeded: a sign-in that lasts longer than its Vault token (31 days, see
-// vault.userTokenHardMax) goes on signing, but cannot store a new key. Not a 401:
-// the sign-in itself is fine.
-const passwordNeeded = "you have been signed in for a long time, and storing a new key needs your password again: please sign out, sign in with your password, and try once more"
-
 func isVaultForbidden(err error) bool {
 	if err == nil {
 		return false
 	}
 	return strings.Contains(err.Error(), "status 403")
+}
+
+// passwordNeeded: a sign-in that lasts longer than its Vault token (31 days, see
+// vault.userTokenHardMax) goes on signing, but cannot open or store a key in
+// Vault. Not a 401: the sign-in itself is fine.
+const passwordNeeded = "you have been signed in for a long time, and this needs your password again: please sign out, sign in with your password, and try once more"
+
+// vaultTokenEnded answers a request that Vault refused because the sign-in's
+// token has ended, and reports whether it did. Any other err is the caller's.
+func (h *Handler) vaultTokenEnded(w http.ResponseWriter, err error, userID string) bool {
+	if !isVaultForbidden(err) {
+		return false
+	}
+	slog.Info("the sign-in's vault token has ended; asked for the password", "user_id", userID)
+	h.errorResponseCode(w, http.StatusConflict, "password_needed", passwordNeeded)
+	return true
 }
 
 // getUserSessionAwaitingVaultToken fetches a session, polling briefly if its
@@ -837,9 +848,7 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	vaultEncryptor := h.getUserVaultEncryptor(r.Context(), claims)
 	if vaultEncryptor != nil {
 		encrypted, err := vaultEncryptor.Encrypt(privateKey)
-		if isVaultForbidden(err) {
-			slog.Info("key not stored: the sign-in's vault token has ended", "user_id", claims.UserID)
-			h.errorResponseCode(w, http.StatusConflict, "password_needed", passwordNeeded)
+		if h.vaultTokenEnded(w, err, claims.UserID) {
 			return
 		}
 		if err != nil {
@@ -958,9 +967,7 @@ func (h *Handler) handleCreateProxyKey(w http.ResponseWriter, r *http.Request, r
 	vaultEncryptor := h.getUserVaultEncryptor(r.Context(), claims)
 	if vaultEncryptor != nil {
 		encrypted, err := vaultEncryptor.Encrypt(localPrivateKey)
-		if isVaultForbidden(err) {
-			slog.Info("key not stored: the sign-in's vault token has ended", "user_id", claims.UserID)
-			h.errorResponseCode(w, http.StatusConflict, "password_needed", passwordNeeded)
+		if h.vaultTokenEnded(w, err, claims.UserID) {
 			return
 		}
 		if err != nil {
@@ -4078,15 +4085,6 @@ func (h *Handler) StartUserTokenRenewal(ctx context.Context) {
 	}
 }
 
-// refreshUserVaultTokens migrates userpass roles to periodic tokens and renews
-// the Vault token on every live session. Safe to call repeatedly: the migration
-// short-circuits once a role is already periodic, and renewing a healthy token
-// just extends its lease.
-//
-// A token that has ALREADY lapsed cannot be revived here — Vault answers 403.
-// That session's keys stay undecryptable until the user logs in again, which is
-// the one path that holds a password. The 403 is logged per user so the
-// condition is visible in logs rather than only as a failed sign.
 // endedSessions is a store that keeps an ended session until its Vault token is
 // taken care of. Stores without it delete ended sessions themselves; their tokens
 // end a day later, for want of renewal.
@@ -4096,6 +4094,15 @@ type endedSessions interface {
 	TakeEndedUserSessions(ctx context.Context, userID string) ([]*storage.UserSession, error)
 }
 
+// refreshUserVaultTokens migrates userpass roles to periodic tokens and renews
+// the Vault token on every live session. Safe to call repeatedly: the migration
+// short-circuits once a role is already periodic, and renewing a healthy token
+// just extends its lease.
+//
+// A token that has ALREADY lapsed cannot be revived here — Vault answers 403.
+// That session's keys stay undecryptable until the user logs in again, which is
+// the one path that holds a password. The 403 is logged per user so the
+// condition is visible in logs rather than only as a failed sign.
 func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 	if h.vaultClient == nil {
 		return
