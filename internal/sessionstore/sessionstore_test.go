@@ -389,3 +389,57 @@ func TestTakeEndedUserSessions(t *testing.T) {
 		t.Error("the wrong session is gone")
 	}
 }
+
+func TestVaultToken_StoredSealed(t *testing.T) {
+	s, mr := newTestStore(t)
+	ctx := context.Background()
+	if err := s.CreateUser(ctx, &storage.User{ID: "user-1", Username: "u", Role: "user"}); err != nil {
+		t.Fatal(err)
+	}
+	old := sampleSession()
+	old.ID, old.VaultToken = "old", "hidden-old"
+	if err := s.CreateUserSession(ctx, old); err != nil { // no key: as before
+		t.Fatal(err)
+	}
+	enc, err := crypto.NewEncryptor(strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetEncryptor(enc)
+	fresh := sampleSession()
+	fresh.ID = "new"
+	if err := s.CreateUserSession(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateUserSessionVaultToken(ctx, "new", "hidden-new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ExtendUserSession(ctx, "new", time.Now().Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	raw := func(id string) string {
+		v, err := mr.Get(sessPrefix + id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if strings.Contains(raw("new"), "hidden") || !strings.Contains(raw("old"), "hidden-old") {
+		t.Fatalf("new: %s\nold: %s", raw("new"), raw("old"))
+	}
+	ttl := mr.TTL(sessPrefix + "old")
+	if sealed, left, err := s.SealStoredSecrets(ctx, true); err != nil || sealed != 1 || left != 0 {
+		t.Fatalf("sealed %d, left %d, %v", sealed, left, err)
+	}
+	if strings.Contains(raw("old"), "hidden") || mr.TTL(sessPrefix+"old") != ttl {
+		t.Errorf("old: %s, lives %v, had %v", raw("old"), mr.TTL(sessPrefix+"old"), ttl)
+	}
+	if sealed, left, err := s.SealStoredSecrets(ctx, true); err != nil || sealed != 0 || left != 0 {
+		t.Errorf("a pass over nothing: %d, %d, %v", sealed, left, err)
+	}
+	for id, want := range map[string]string{"old": "hidden-old", "new": "hidden-new"} {
+		if got, err := s.GetUserSession(ctx, id); err != nil || got.VaultToken != want || got.UserAgent != "test-agent" {
+			t.Errorf("%s: %+v, %v", id, got, err)
+		}
+	}
+}

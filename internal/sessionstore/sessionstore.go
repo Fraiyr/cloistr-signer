@@ -16,6 +16,7 @@ package sessionstore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -51,6 +52,88 @@ func (s *Store) SetEncryptor(enc *crypto.Encryptor) {
 	if below, ok := s.Storage.(storage.SecretHolder); ok {
 		below.SetEncryptor(enc)
 	}
+}
+
+// record returns what is stored for a session, its Vault token sealed.
+func (s *Store) record(sess *storage.UserSession) sessionRecord {
+	r := toRecord(sess)
+	r.VaultToken = storage.SealSecret(s.secrets, storage.SecretWebSession, sess.ID, sess.VaultToken)
+	return r
+}
+
+// SealStoredSecrets: see storage.SecretSealer. The sessions are found through
+// their accounts, which needs no right to list the cache's keys.
+func (s *Store) SealStoredSecrets(ctx context.Context, _ bool) (sealed, left int, err error) {
+	if below, ok := s.Storage.(storage.SecretSealer); ok {
+		if sealed, left, err = below.SealStoredSecrets(ctx, false); err != nil {
+			return sealed, left, err
+		}
+	}
+	users, err := s.ListUsers(ctx)
+	if err != nil {
+		return sealed, left, err
+	}
+	for _, u := range users {
+		ids, err := s.rdb.SMembers(ctx, s.userKey(u.ID)).Result()
+		if err != nil {
+			return sealed, left, err
+		}
+		for batch := range slices.Chunk(ids, 500) {
+			keys := make([]string, len(batch))
+			for i, id := range batch {
+				keys[i] = s.sessKey(id)
+			}
+			values, err := s.rdb.MGet(ctx, keys...).Result()
+			if err != nil {
+				return sealed, left, err
+			}
+			for i, v := range values {
+				data, _ := v.(string)
+				if !unsealed([]byte(data)) {
+					continue
+				}
+				switch err := s.sealOne(ctx, keys[i]); {
+				case err == nil:
+					sealed++
+				case errors.Is(err, redis.TxFailedErr):
+					left++ // written meanwhile, most likely sealed
+				default:
+					return sealed, left, err
+				}
+			}
+		}
+	}
+	return sealed, left, nil
+}
+
+func unsealed(data []byte) bool {
+	var r sessionRecord
+	return json.Unmarshal(data, &r) == nil && r.VaultToken != "" && !crypto.IsBound(r.VaultToken)
+}
+
+// sealOne rewrites one session, unless somebody else writes it meanwhile.
+func (s *Store) sealOne(ctx context.Context, key string) error {
+	return s.rdb.Watch(ctx, func(tx *redis.Tx) error {
+		data, err := tx.Get(ctx, key).Bytes()
+		if errors.Is(err, redis.Nil) || err == nil && !unsealed(data) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var r sessionRecord
+		if err := json.Unmarshal(data, &r); err != nil {
+			return err
+		}
+		if data, err = json.Marshal(s.record(r.toSession())); err != nil {
+			return err
+		}
+		_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
+			p.Set(ctx, key, data, redis.KeepTTL)
+			return nil
+		})
+		return err
+	}, key)
 }
 
 // session returns a record's session, its Vault token readable.
@@ -132,7 +215,7 @@ func (s *Store) CreateUserSession(ctx context.Context, session *storage.UserSess
 	if ttl <= 0 {
 		ttl = time.Minute // never persist with a non-positive TTL (would be immortal)
 	}
-	data, err := json.Marshal(toRecord(session))
+	data, err := json.Marshal(s.record(session))
 	if err != nil {
 		return fmt.Errorf("marshal session: %w", err)
 	}
@@ -293,7 +376,7 @@ func (s *Store) mutate(ctx context.Context, id string, fn func(*storage.UserSess
 		return err
 	}
 	fn(sess)
-	data, err := json.Marshal(toRecord(sess))
+	data, err := json.Marshal(s.record(sess))
 	if err != nil {
 		return fmt.Errorf("marshal session: %w", err)
 	}
@@ -321,7 +404,7 @@ func (s *Store) ExtendUserSession(ctx context.Context, id string, expiresAt time
 		return storage.ErrSessionNotFound
 	}
 	sess.ExpiresAt = expiresAt
-	data, err := json.Marshal(toRecord(sess))
+	data, err := json.Marshal(s.record(sess))
 	if err != nil {
 		return fmt.Errorf("marshal session: %w", err)
 	}

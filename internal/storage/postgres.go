@@ -582,7 +582,7 @@ func (ps *PostgresStorage) CreateKey(ctx context.Context, key *Key) error {
 	_, err := ps.db.ExecContext(ctx, `
 		INSERT INTO signer_keys (id, name, pubkey, key_type, encrypted_nsec, encryption_method, bunker_uri, upstream_pubkey, relays, created_at, created_by, owner_id, single_grant)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-		key.ID, key.Name, key.Pubkey, keyType, nullString(key.EncryptedNsec), encryptionMethod, nullString(key.BunkerURI),
+		key.ID, key.Name, key.Pubkey, keyType, nullString(key.EncryptedNsec), encryptionMethod, nullString(SealSecret(ps.secrets, SecretBunkerURI, key.ID, key.BunkerURI)),
 		nullString(key.UpstreamPubkey), pq.Array(key.Relays), key.CreatedAt, key.CreatedBy, nullString(key.OwnerID), key.SingleGrant)
 	if err != nil {
 		if isDuplicateError(err) {
@@ -773,7 +773,7 @@ func (ps *PostgresStorage) UpdateKey(ctx context.Context, key *Key) error {
 			key_type = $7, bunker_uri = $8, upstream_pubkey = $9
 		WHERE id = $10`,
 		key.Name, key.RequireApproval, key.DisposableMode, key.CoverTraffic, key.TorEgress, pq.Array(key.Relays),
-		key.KeyType, nullString(key.BunkerURI), nullString(key.UpstreamPubkey), key.ID)
+		key.KeyType, nullString(SealSecret(ps.secrets, SecretBunkerURI, key.ID, key.BunkerURI)), nullString(key.UpstreamPubkey), key.ID)
 	if err != nil {
 		return err
 	}
@@ -1163,7 +1163,7 @@ func (ps *PostgresStorage) CreateSession(ctx context.Context, session *Session) 
 			expires_at = EXCLUDED.expires_at,
 			vault_token = EXCLUDED.vault_token`,
 		session.ID, session.KeyID, session.ClientPubkey, pq.Array(session.Permissions), session.CreatedAt, session.ExpiresAt,
-		nullString(session.VaultToken))
+		nullString(SealSecret(ps.secrets, SecretAppSession, session.ID, session.VaultToken)))
 	return err
 }
 
@@ -1602,7 +1602,7 @@ func (ps *PostgresStorage) CreateUser(ctx context.Context, user *User) error {
 			failed_login_attempts, locked_until, last_login_at, last_login_ip, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
 		user.ID, user.Username, nullString(user.Email), nullString(user.Pubkey), user.Role,
-		user.PasswordHash, nullString(user.MFASecret),
+		user.PasswordHash, nullString(SealSecret(ps.secrets, SecretMFA, user.ID, user.MFASecret)),
 		user.MFAEnabled, pq.Array(user.BackupCodes), user.BackupCodesUsed, user.FailedLoginAttempts,
 		user.LockedUntil, user.LastLoginAt, nullString(user.LastLoginIP), user.CreatedAt, user.UpdatedAt)
 	if err != nil {
@@ -1728,7 +1728,7 @@ func (ps *PostgresStorage) UpdateUser(ctx context.Context, user *User) error {
 			last_login_at = $11, last_login_ip = $12, updated_at = $13
 		WHERE id = $14`,
 		user.Username, nullString(user.Email), nullString(user.Pubkey), user.Role,
-		nullString(user.MFASecret),
+		nullString(SealSecret(ps.secrets, SecretMFA, user.ID, user.MFASecret)),
 		user.MFAEnabled, pq.Array(user.BackupCodes), user.BackupCodesUsed, user.FailedLoginAttempts,
 		user.LockedUntil, user.LastLoginAt, nullString(user.LastLoginIP), user.UpdatedAt, user.ID)
 	if err != nil {
@@ -1890,7 +1890,7 @@ func (ps *PostgresStorage) CreateUserSession(ctx context.Context, session *UserS
 	_, err := ps.db.ExecContext(ctx, `
 		INSERT INTO signer_web_sessions (id, user_id, token_hash, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-		session.ID, session.UserID, nullString(session.Token), nullString(session.VaultToken), nullString(session.UserAgent),
+		session.ID, session.UserID, nullString(session.Token), nullString(SealSecret(ps.secrets, SecretWebSession, session.ID, session.VaultToken)), nullString(session.UserAgent),
 		nullString(session.IPAddress), session.RememberDevice, session.LastActivity, session.ExpiresAt, session.CreatedAt)
 	return err
 }
@@ -2030,7 +2030,7 @@ func (ps *PostgresStorage) UpdateUserSessionActivity(ctx context.Context, id str
 
 func (ps *PostgresStorage) UpdateUserSessionVaultToken(ctx context.Context, id, vaultToken string) error {
 	result, err := ps.db.ExecContext(ctx, `
-		UPDATE signer_web_sessions SET vault_token = $1, vault_token_dead_at = NULL, vault_token_lease_end = NULL WHERE id = $2 AND expires_at > NOW()`, vaultToken, id)
+		UPDATE signer_web_sessions SET vault_token = $1, vault_token_dead_at = NULL, vault_token_lease_end = NULL WHERE id = $2 AND expires_at > NOW()`, SealSecret(ps.secrets, SecretWebSession, id, vaultToken), id)
 	if err != nil {
 		return err
 	}
@@ -2618,7 +2618,7 @@ func (ps *PostgresStorage) CreateFrostShare(ctx context.Context, share *FrostSha
 		INSERT INTO signer_frost_shares (id, frost_key_id, share_index, encrypted_share, holder_pubkey, holder_bunker_uri, is_local, public_share, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 		share.ID, share.FrostKeyID, share.ShareIndex, share.EncryptedShare,
-		nullString(share.HolderPubkey), nullString(share.HolderBunkerURI),
+		nullString(share.HolderPubkey), nullString(SealSecret(ps.secrets, SecretShareHolder, share.ID, share.HolderBunkerURI)),
 		share.IsLocal, share.PublicShare, share.CreatedAt)
 	if err != nil {
 		if isDuplicateError(err) {

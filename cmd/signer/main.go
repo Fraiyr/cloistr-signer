@@ -473,6 +473,24 @@ func main() {
 		}
 	}()
 
+	// Secrets stored before they were sealed: a replica of the release before this
+	// one may still write some while it is being replaced, so the pass runs again
+	// every hour. "none left" in the log is when a later release may refuse them.
+	if sealer, ok := store.(storage.SecretSealer); ok {
+		go func() {
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			for {
+				sealStoredSecrets(ctx, sealer)
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	}
+
 	// Cover-traffic emitter (privacy-architecture §3.11): publishes ephemeral
 	// NIP-17-shaped decoys to relays of keys with cover_traffic enabled, on a
 	// randomized 15-30 minute cadence. Decoys are signed by one-time-use
@@ -602,6 +620,19 @@ func main() {
 }
 
 const signerIdentityKey = "signer_identity_privkey"
+
+// sealStoredSecrets runs one pass over the secrets stored before they were sealed.
+func sealStoredSecrets(ctx context.Context, sealer storage.SecretSealer) {
+	sealed, left, err := sealer.SealStoredSecrets(ctx, true)
+	switch {
+	case err != nil:
+		slog.Warn("sealing stored secrets did not finish; the next pass goes on", "sealed", sealed, "error", err)
+	case sealed+left > 0:
+		slog.Info("sealed stored secrets", "sealed", sealed, "changed_meanwhile", left)
+	default:
+		slog.Info("sealed stored secrets: none left")
+	}
+}
 
 // sessionStoreWait is how long a start waits for the session cache, which may be
 // electing a new master.
