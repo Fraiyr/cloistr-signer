@@ -1452,7 +1452,7 @@ func (h *Handler) fetchNIP11(relayURL string) *NIP11Info {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		slog.Debug("NIP-11 fetch failed", "url", relayURL, "error", err)
+		slog.Debug("NIP-11 fetch failed", "relay_host", relayURL, "error", err)
 		return nil
 	}
 	defer resp.Body.Close()

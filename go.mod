@@ -3,7 +3,7 @@ module git.aegis-hq.xyz/coldforge/cloistr-signer
 go 1.26.6
 
 require (
-	git.aegis-hq.xyz/coldforge/cloistr-common v0.6.3
+	git.aegis-hq.xyz/coldforge/cloistr-common v0.9.0
 	github.com/alicebob/miniredis/v2 v2.40.0
 	github.com/btcsuite/btcd/btcec/v2 v2.5.0
 	github.com/btcsuite/btcd/btcutil v1.2.0

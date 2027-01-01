@@ -118,7 +118,7 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	if err == nil || !isTimeout(err) {
 		return resp, err
 	}
-	slog.Warn("vault request timed out, retrying once", "method", req.Method, "path", req.URL.Path)
+	slog.Warn("vault request timed out, retrying once", "method", req.Method, "vault_path", req.URL.Path)
 	retry := req.Clone(req.Context())
 	if req.GetBody != nil {
 		if body, berr := req.GetBody(); berr == nil {
@@ -210,7 +210,7 @@ func (t *phaseTimings) log(req *http.Request, reqErr error) {
 	total := time.Since(t.start)
 	slog.Info("vault httptrace",
 		"method", req.Method,
-		"path", req.URL.Path,
+		"vault_path", req.URL.Path,
 		"remote", t.remoteAddr,
 		"conn_reused", t.connReused,
 		"conn_was_idle", t.connWasIdle,

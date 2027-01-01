@@ -693,24 +693,24 @@ func (s *Signer) handleEventWithRelay(event *nostr.Event, sourceRelay string) {
 	// parse) costs in proportion to the request.
 	if len(event.Tags) > maxRequestTags {
 		slog.Warn("event dropped: too many tags", "tags", len(event.Tags), "limit", maxRequestTags,
-			"from", shorten.ID(event.PubKey), "relay", sourceRelay)
+			"from", shorten.ID(event.PubKey), "relay_host", sourceRelay)
 		return
 	}
 	if size := requestSize(event); size > maxRequestBytes {
 		slog.Warn("event dropped: request too large", "bytes", size, "limit", maxRequestBytes,
-			"from", shorten.ID(event.PubKey), "relay", sourceRelay)
+			"from", shorten.ID(event.PubKey), "relay_host", sourceRelay)
 		return
 	}
 
 	// Duplicates and claims go by the ID, so it must belong to the content.
 	if !event.CheckID() {
-		slog.Warn("event dropped: its ID does not match its content", "relay", sourceRelay)
+		slog.Warn("event dropped: its ID does not match its content", "relay_host", sourceRelay)
 		return
 	}
 
 	// A request past its own NIP-40 expiration is never answered.
 	if expired, exp := nip40Expired(event.Tags); expired {
-		slog.Info("expired NIP-46 request skipped", "event_id", event.ID, "expiration", exp, "relay", sourceRelay)
+		slog.Info("expired NIP-46 request skipped", "event_id", event.ID, "expiration", exp, "relay_host", sourceRelay)
 		return
 	}
 
@@ -719,7 +719,7 @@ func (s *Signer) handleEventWithRelay(event *nostr.Event, sourceRelay string) {
 	s.seenEventsLock.Lock()
 	if _, seen := s.seenEvents[event.ID]; seen {
 		s.seenEventsLock.Unlock()
-		slog.Debug("skipping duplicate event", "event_id", event.ID, "relay", sourceRelay)
+		slog.Debug("skipping duplicate event", "event_id", event.ID, "relay_host", sourceRelay)
 		return
 	}
 	s.seenEvents[event.ID] = time.Now()
@@ -801,7 +801,7 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 	// private message is an encryption and a signature, and its time is theirs.
 	slog.Info("received NIP-46 request",
 		"event_id", event.ID,
-		"source_relay", sourceRelay,
+		"relay_host", sourceRelay,
 		"event_created", time.Unix(int64(event.CreatedAt), 0).Format(time.RFC3339),
 		"latency_ms", time.Since(time.Unix(int64(event.CreatedAt), 0)).Milliseconds(),
 	)
@@ -849,7 +849,7 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 
 	decryptDuration := time.Since(requestStart)
 	slog.Info("processing request",
-		"request_id", request.ID,
+		"request_id", shorten.To(request.ID, 8),
 		"event_id", event.ID,
 		"decrypt_ms", decryptDuration.Milliseconds(),
 	)
@@ -881,7 +881,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 	// Log timing at the end
 	defer func() {
 		slog.Info("request completed",
-			"request_id", request.ID,
+			"request_id", shorten.To(request.ID, 8),
 			"total_ms", time.Since(requestStart).Milliseconds(),
 		)
 	}()
@@ -1844,7 +1844,7 @@ func (s *Signer) publishCosignRequest(ctx context.Context, payload *CosignReques
 	published := 0
 	for _, relayURL := range relays {
 		if err := s.relayClient.PublishToRelay(pubCtx, relayURL, event); err != nil {
-			slog.Warn("cosign publish failed on relay", "relay", relayURL, "error", err)
+			slog.Warn("cosign publish failed on relay", "relay_host", relayURL, "error", err)
 			continue
 		}
 		published++
@@ -2289,7 +2289,7 @@ func (s *Signer) sendResponse(ctx context.Context, signerPubkey, privateKey, cli
 
 	data, err := json.Marshal(response)
 	if err != nil {
-		slog.Error("failed to marshal response", "error", err, "request_id", response.ID)
+		slog.Error("failed to marshal response", "error", err, "request_id", shorten.To(response.ID, 8))
 		return
 	}
 
@@ -2371,8 +2371,8 @@ func (s *Signer) sendResponse(ctx context.Context, signerPubkey, privateKey, cli
 	for _, relay := range relaysToTry {
 		if err := keyClient.PublishToRelay(ctx, relay, &event); err != nil {
 			slog.Debug("publish attempt to relay failed",
-				"request_id", response.ID,
-				"relay", relay,
+				"request_id", shorten.To(response.ID, 8),
+				"relay_host", relay,
 				"error", err,
 			)
 			lastErr = err
@@ -2384,7 +2384,7 @@ func (s *Signer) sendResponse(ctx context.Context, signerPubkey, privateKey, cli
 
 	if successRelay == "" {
 		slog.Error("failed to publish response to any relay",
-			"request_id", response.ID,
+			"request_id", shorten.To(response.ID, 8),
 			"relays_tried", relaysToTry,
 			"last_error", lastErr,
 			"publish_ms", time.Since(publishStart).Milliseconds(),
@@ -2393,8 +2393,8 @@ func (s *Signer) sendResponse(ctx context.Context, signerPubkey, privateKey, cli
 	}
 
 	slog.Info("sent response",
-		"request_id", response.ID,
-		"relay", successRelay,
+		"request_id", shorten.To(response.ID, 8),
+		"relay_host", successRelay,
 		"event_id", event.ID,
 		"has_error", response.Error != "",
 		"nip44", useNIP44,
@@ -2547,19 +2547,19 @@ func (s *Signer) SendNostrConnectResponse(ctx context.Context, signerPubkey, cli
 	// a locked key, and must be as visible.
 	if s.relayClient == nil {
 		slog.Error("no relay client; nostrconnect ack cannot be sent, client will get NO response",
-			"relay", relayURL, "client", shorten.ID(clientPubkey))
+			"relay_host", relayURL, "client", shorten.ID(clientPubkey))
 		return
 	}
 
 	// Publish to the specified relay
 	if err := s.relayClient.PublishToRelay(ctx, relayURL, &event); err != nil {
-		slog.Error("failed to publish nostrconnect response", "relay", relayURL, "error", err)
+		slog.Error("failed to publish nostrconnect response", "relay_host", relayURL, "error", err)
 		return
 	}
 
 	slog.Info("sent nostrconnect response",
 		"to", shorten.ID(clientPubkey),
-		"relay", relayURL, // as the client requested it
+		"relay_host", relayURL, // as the client requested it
 		"dialed_relay", s.relayClient.DialURL(relayURL),
 		"event_id", event.ID,
 		"signer_pubkey", signerPubkey,
@@ -2789,7 +2789,7 @@ POST /api/v1/requests/{id}/deny`,
 				if err := s.relayClient.PublishToRelay(ctx, relayURL, &event); err != nil {
 					slog.Debug("failed to publish to admin relay",
 						"admin", shorten.ID(adminPubkey),
-						"relay", relayURL,
+						"relay_host", relayURL,
 						"error", err,
 					)
 					continue

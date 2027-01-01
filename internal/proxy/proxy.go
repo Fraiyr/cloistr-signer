@@ -153,7 +153,7 @@ func (c *Client) Connect(ctx context.Context, bunkerURI string, localPrivkey, lo
 		relay, err := nostr.RelayConnect(connCtx, relayURL, relayaddr.RelayOptions(relayURL)...)
 		if err != nil {
 			lastErr = err
-			slog.Warn("failed to connect to upstream relay", "relay", relayURL, "error", err)
+			slog.Warn("failed to connect to upstream relay", "relay_host", relayURL, "error", err)
 			continue
 		}
 		conn.relay = relay
@@ -211,7 +211,7 @@ func (c *Client) Connect(ctx context.Context, bunkerURI string, localPrivkey, lo
 
 	slog.Info("connected to upstream signer",
 		"signer", shorten.ID(uri.SignerPubkey),
-		"relay", conn.relay.URL,
+		"relay_host", conn.relay.URL,
 		"local_pubkey", shorten.ID(localPubkey),
 	)
 
@@ -341,7 +341,7 @@ func (conn *UpstreamConnection) subscribeToResponses(ready chan<- struct{}) {
 	// Mark connection as disconnected so GetConnection will reconnect
 	slog.Warn("upstream relay subscription closed, connection lost",
 		"upstream", shorten.ID(conn.URI.SignerPubkey),
-		"relay", conn.relay.URL,
+		"relay_host", conn.relay.URL,
 	)
 	conn.connected.Store(false)
 
@@ -407,7 +407,7 @@ func (conn *UpstreamConnection) handleResponse(event *nostr.Event) {
 	}
 
 	slog.Debug("received upstream response",
-		"request_id", response.ID,
+		"request_id", shorten.To(response.ID, 8),
 		"has_result", response.Result != "",
 		"has_error", response.Error != "",
 	)
@@ -421,10 +421,10 @@ func (conn *UpstreamConnection) handleResponse(event *nostr.Event) {
 		select {
 		case pending.respChan <- &response:
 		default:
-			slog.Warn("response channel full", "request_id", response.ID)
+			slog.Warn("response channel full", "request_id", shorten.To(response.ID, 8))
 		}
 	} else {
-		slog.Debug("no pending request for response", "request_id", response.ID)
+		slog.Debug("no pending request for response", "request_id", shorten.To(response.ID, 8))
 	}
 }
 

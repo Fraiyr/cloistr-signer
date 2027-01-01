@@ -658,7 +658,7 @@ func (h *Handler) sendDM(ctx context.Context, signerPubkey, privateKey, recipien
 			// For DMs, publish to recipient's all relays (both read and write)
 			relaysToPublish = prefs.AllRelays()
 			slog.Debug("using recipient relay preferences",
-				"recipient", shorten.ID(recipientPubkey),
+				"to", shorten.ID(recipientPubkey),
 				"relays", relaysToPublish,
 				"source", prefs.Source,
 			)
@@ -671,8 +671,8 @@ func (h *Handler) sendDM(ctx context.Context, signerPubkey, privateKey, recipien
 		for _, relayURL := range relaysToPublish {
 			if err := h.relayClient.PublishToRelay(ctx, relayURL, &event); err != nil {
 				slog.Debug("failed to publish DM to recipient relay",
-					"recipient", shorten.ID(recipientPubkey),
-					"relay", relayURL,
+					"to", shorten.ID(recipientPubkey),
+					"relay_host", relayURL,
 					"error", err,
 				)
 				continue

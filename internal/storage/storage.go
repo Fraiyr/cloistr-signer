@@ -837,7 +837,7 @@ func New(cfg config.StorageConfig) (Storage, error) {
 		if path == "" {
 			path = "cloistr-signer.db"
 		}
-		slog.Info("using SQLite storage", "path", path)
+		slog.Info("using SQLite storage", "file", path)
 		return NewSQLiteStorage(path)
 	default:
 		return nil, fmt.Errorf("unknown storage type: %s", cfg.Type)

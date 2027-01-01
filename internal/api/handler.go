@@ -1504,7 +1504,7 @@ func (h *Handler) handleSetPermission(w http.ResponseWriter, r *http.Request, ke
 
 	slog.Info("set permission",
 		"key", keyID,
-		"user", shorten.ID(req.UserPubkey),
+		"client", shorten.ID(req.UserPubkey),
 		"methods", req.Methods,
 	)
 
@@ -1546,7 +1546,7 @@ func (h *Handler) handleDeletePermission(w http.ResponseWriter, r *http.Request,
 	// The consent too: with it, a removed app would be let back in without asking.
 	// It goes first: if this fails, the app is still listed and can be tried again.
 	if err := h.storage.RevokeAppConsent(r.Context(), claims.UserID, pubkey); err != nil && !errors.Is(err, storage.ErrConsentNotFound) {
-		slog.Error("failed to revoke app consent", "key", keyID, "user", shorten.ID(pubkey), "error", err)
+		slog.Error("failed to revoke app consent", "key", keyID, "client", shorten.ID(pubkey), "error", err)
 		h.errorResponse(w, http.StatusInternalServerError, "failed to delete permission")
 		return
 	}
@@ -1554,7 +1554,7 @@ func (h *Handler) handleDeletePermission(w http.ResponseWriter, r *http.Request,
 		h.errorResponse(w, http.StatusInternalServerError, "failed to delete permission")
 		return
 	}
-	slog.Info("deleted permission", "key", keyID, "user", shorten.ID(pubkey))
+	slog.Info("deleted permission", "key", keyID, "client", shorten.ID(pubkey))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1687,7 +1687,7 @@ func (h *Handler) handleUpdatePermissionName(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	slog.Info("updated permission name", "key", keyID, "user", shorten.ID(pubkey))
+	slog.Info("updated permission name", "key", keyID, "client", shorten.ID(pubkey))
 	h.jsonResponse(w, http.StatusOK, map[string]string{"status": "updated"})
 }
 
@@ -1787,7 +1787,7 @@ func (h *Handler) requireRequestOwner(w http.ResponseWriter, r *http.Request, ke
 
 	if key.OwnerID != claims.UserID {
 		slog.Warn("rejected pending-request access for non-owner",
-			"user", claims.UserID,
+			"user_id", claims.UserID,
 			"key", shorten.ID(keyPubkey),
 		)
 		h.errorResponse(w, http.StatusNotFound, notFoundMsg)
@@ -4911,7 +4911,7 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 	slog.Info("nostrconnect established",
 		"client", shorten.ID(clientPubkey),
 		"key", req.KeyID,
-		"relay", relay,
+		"relay_host", relay,
 	)
 
 	h.jsonResponse(w, http.StatusOK, NostrConnectResponse{
@@ -5022,7 +5022,7 @@ func (h *Handler) keyHereOrAnswered(w http.ResponseWriter, r *http.Request, clai
 		}
 	}
 	slog.Warn("nostrconnect refused: key not unlocked on this replica",
-		"client", shorten.ID(clientPubkey), "key", key.ID, "user", claims.UserID)
+		"client", shorten.ID(clientPubkey), "key", key.ID, "user_id", claims.UserID)
 	h.errorResponseCode(w, http.StatusConflict, "key_locked",
 		"Your signing key is locked on this server. Sign in with your password to unlock it.")
 	return false
@@ -5238,7 +5238,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		// require explicit approval for new app connections. Ask the client to
 		// show a consent prompt, then re-POST with consent=true.
 		slog.Info("nostrconnect consent required (key requires approval)",
-			"client", shorten.ID(clientPubkey), "user", claims.UserID)
+			"client", shorten.ID(clientPubkey), "user_id", claims.UserID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			ConsentRequired: true,
 			AppID:           clientPubkey,

@@ -113,7 +113,7 @@ func (e *CoverTrafficEmitter) emitOnce(ctx context.Context) error {
 		pubCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		if err := e.relayClient.PublishToRelay(pubCtx, relayURL, decoy); err != nil {
 			slog.Debug("cover-traffic publish failed",
-				"relay", relayURL,
+				"relay_host", relayURL,
 				"key_id", key.ID,
 				"error", err,
 			)

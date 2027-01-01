@@ -169,7 +169,7 @@ func dmEventHandler(pubkey, privateKey string, handler DMHandler) func(*nostr.Ev
 			return
 		}
 
-		slog.Debug("received DM", "type", msg.Type, "from", event.PubKey, "relay", relayURL)
+		slog.Debug("received DM", "type", msg.Type, "from", event.PubKey, "relay_host", relayURL)
 		handler(event.PubKey, &msg)
 	}
 }
@@ -210,10 +210,10 @@ func (c *Client) subscribeDMsWithAuth(ctx context.Context, privateKey string, fi
 func (c *Client) subscribeDMToRelayWithAuth(ctx context.Context, privateKey, url string, relay *nostr.Relay, filters nostr.Filters, handler func(*nostr.Event, string)) {
 	sub, err := relay.Subscribe(ctx, filters)
 	if err != nil {
-		slog.Warn("DM subscription failed", "url", url, "error", err)
+		slog.Warn("DM subscription failed", "relay_host", url, "error", err)
 		return
 	}
-	slog.Info("DM subscription started", "url", url)
+	slog.Info("DM subscription started", "relay_host", url)
 
 	for {
 		select {
@@ -221,31 +221,31 @@ func (c *Client) subscribeDMToRelayWithAuth(ctx context.Context, privateKey, url
 			return
 		case reason, ok := <-sub.ClosedReason:
 			if !ok {
-				slog.Warn("DM subscription closed", "url", url)
+				slog.Warn("DM subscription closed", "relay_host", url)
 				return
 			}
 			// Check if auth is required
 			if isAuthRequiredReason(reason) {
-				slog.Info("DM subscription requires auth, authenticating", "url", url, "reason", reason)
+				slog.Info("DM subscription requires auth, authenticating", "relay_host", url, "reason", reason)
 				if authErr := c.authenticateRelayWithKey(ctx, relay, privateKey); authErr != nil {
-					slog.Warn("DM auth failed", "url", url, "error", authErr)
+					slog.Warn("DM auth failed", "relay_host", url, "error", authErr)
 					return
 				}
-				slog.Info("DM auth successful, resubscribing", "url", url)
+				slog.Info("DM auth successful, resubscribing", "relay_host", url)
 				// Resubscribe after auth
 				sub, err = relay.Subscribe(ctx, filters)
 				if err != nil {
-					slog.Warn("DM resubscription failed", "url", url, "error", err)
+					slog.Warn("DM resubscription failed", "relay_host", url, "error", err)
 					return
 				}
-				slog.Info("DM resubscription successful", "url", url)
+				slog.Info("DM resubscription successful", "relay_host", url)
 			} else {
-				slog.Warn("DM subscription closed", "url", url, "reason", reason)
+				slog.Warn("DM subscription closed", "relay_host", url, "reason", reason)
 				return
 			}
 		case ev, ok := <-sub.Events:
 			if !ok {
-				slog.Warn("DM subscription events closed", "url", url)
+				slog.Warn("DM subscription events closed", "relay_host", url)
 				return
 			}
 			safe.Do("handling a relay event", func() { handler(ev, url) })
@@ -262,11 +262,11 @@ func (c *Client) reconnectDMsWithAuth(ctx context.Context, privateKey string, fi
 		if _, exists := c.relays[url]; !exists {
 			relay, err := relayConnect(ctx, url)
 			if err != nil {
-				slog.Debug("DM reconnect failed", "url", url, "error", err)
+				slog.Debug("DM reconnect failed", "relay_host", url, "error", err)
 				continue
 			}
 			c.relays[url] = relay
-			slog.Info("DM reconnected to relay", "url", url)
+			slog.Info("DM reconnected to relay", "relay_host", url)
 			go c.subscribeDMToRelayWithAuth(ctx, privateKey, url, relay, filters, handler)
 		}
 	}
@@ -308,7 +308,7 @@ func (c *Client) QueryDMs(ctx context.Context, privateKey string, since, until t
 	for _, relay := range c.relays {
 		events, err := relay.QuerySync(ctx, nostr.Filter(filters[0]))
 		if err != nil {
-			slog.Warn("failed to query relay for DMs", "url", relay.URL, "error", err)
+			slog.Warn("failed to query relay for DMs", "relay_host", relay.URL, "error", err)
 			continue
 		}
 

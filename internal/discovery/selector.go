@@ -127,7 +127,7 @@ func deduplicateRelays(relays []string, max int) []string {
 		// Normalize URL (lowercase, trim trailing slash)
 		normalized := normalizeRelayURL(relay)
 		if normalized == "" {
-			slog.Debug("skipping invalid relay URL", "relay", relay)
+			slog.Debug("skipping invalid relay URL", "relay_host", relay)
 			continue
 		}
 
@@ -138,7 +138,7 @@ func deduplicateRelays(relays []string, max int) []string {
 				break
 			}
 		} else {
-			slog.Debug("skipping duplicate relay", "relay", relay, "normalized", normalized)
+			slog.Debug("skipping duplicate relay", "relay_host", relay, "normalized", normalized)
 		}
 	}
 

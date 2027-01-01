@@ -139,11 +139,11 @@ func (c *KeyRelayClient) Connect(ctx context.Context) {
 		}
 		relay, err := c.dialer.dial(ctx, url)
 		if err != nil {
-			slog.Warn("failed to connect per-key relay", "pubkey", shorten.ID(c.pubkey), "url", url, "error", err)
+			slog.Warn("failed to connect per-key relay", "pubkey", shorten.ID(c.pubkey), "relay_host", url, "error", err)
 			continue
 		}
 		c.storeRelay(url, relay)
-		slog.Debug("per-key relay connected", "pubkey", shorten.ID(c.pubkey), "url", url)
+		slog.Debug("per-key relay connected", "pubkey", shorten.ID(c.pubkey), "relay_host", url)
 		// Don't proactively auth - will auth reactively when publish fails with auth-required
 	}
 
@@ -197,7 +197,7 @@ func (c *KeyRelayClient) Disconnect() {
 	c.closed = true
 	for url, relay := range c.relays {
 		relay.Close()
-		slog.Debug("per-key relay disconnected", "pubkey", shorten.ID(c.pubkey), "url", url)
+		slog.Debug("per-key relay disconnected", "pubkey", shorten.ID(c.pubkey), "relay_host", url)
 	}
 	c.relays = make(map[string]*nostr.Relay)
 }
@@ -294,7 +294,7 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 		if err == nil {
 			if attempt > 0 {
 				slog.Info("publish succeeded after retry",
-					"url", url,
+					"relay_host", url,
 					"attempt", attempt+1,
 					"publish_ms", time.Since(publishStart).Milliseconds(),
 					"event_kind", event.Kind,
@@ -305,7 +305,7 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 
 		// Log the actual error for debugging rate limit issues
 		slog.Info("publish attempt failed",
-			"url", url,
+			"relay_host", url,
 			"attempt", attempt+1,
 			"max_attempts", maxRetries+1,
 			"error", err.Error(),
@@ -317,7 +317,7 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 
 		// Handle connection errors by reconnecting
 		if isConnectionError(err) {
-			slog.Info("connection error detected, reconnecting", "url", url)
+			slog.Info("connection error detected, reconnecting", "relay_host", url)
 			c.mu.Lock()
 			if c.relays[url] == currentRelay {
 				delete(c.relays, url) // Remove stale relay
@@ -325,7 +325,7 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 			c.mu.Unlock()
 			newRelay, connectErr := c.dialer.dial(ctx, url)
 			if connectErr != nil {
-				slog.Warn("failed to reconnect to relay", "url", url, "error", connectErr)
+				slog.Warn("failed to reconnect to relay", "relay_host", url, "error", connectErr)
 				// Continue with backoff, maybe next attempt will succeed
 			} else if stored := c.storeRelay(url, newRelay); stored != nil {
 				currentRelay = stored
@@ -337,7 +337,7 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 
 		// Handle auth required
 		if isAuthRequired(err) || isRestricted(err) {
-			slog.Debug("auth required, authenticating", "url", url)
+			slog.Debug("auth required, authenticating", "relay_host", url)
 			if authErr := c.authenticateRelay(ctx, relay); authErr == nil {
 				err = relay.Publish(ctx, *event)
 				if err == nil {
@@ -349,7 +349,7 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 		// Handle POW required
 		difficulty := parsePowRequirement(err.Error())
 		if difficulty > 0 {
-			slog.Info("relay requires POW, mining...", "url", url, "difficulty", difficulty)
+			slog.Info("relay requires POW, mining...", "relay_host", url, "difficulty", difficulty)
 			powEvent, powErr := c.mineAndSignPow(ctx, event, difficulty)
 			if powErr != nil {
 				return powErr
@@ -376,7 +376,7 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 			return err
 		}
 
-		slog.Info("retrying after backoff", "url", url, "backoff_ms", backoff.Milliseconds(), "next_attempt", attempt+2, "error", err.Error())
+		slog.Info("retrying after backoff", "relay_host", url, "backoff_ms", backoff.Milliseconds(), "next_attempt", attempt+2, "error", err.Error())
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -504,7 +504,7 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 	// First attempt without auth
 	sub, err := relay.Subscribe(ctx, filters)
 	if err != nil {
-		slog.Warn("initial subscribe failed", "pubkey", shorten.ID(c.pubkey), "url", url, "error", err)
+		slog.Warn("initial subscribe failed", "pubkey", shorten.ID(c.pubkey), "relay_host", url, "error", err)
 		// Check if it's an auth-related error
 		if isAuthRequired(err) || isRestricted(err) {
 			sub = c.authAndRetrySubscribe(ctx, url, relay, filters)
@@ -514,7 +514,7 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 		}
 	}
 
-	slog.Info("subscribed", "pubkey", shorten.ID(c.pubkey), "url", url, "filters", filters)
+	slog.Info("subscribed", "pubkey", shorten.ID(c.pubkey), "relay_host", url, "filters", filters)
 
 	// Monitor for immediate CLOSED (auth rejection) vs normal event flow
 	stored := true // until EOSE, events come from the relay's storage
@@ -528,10 +528,10 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 		case reason, ok := <-sub.ClosedReason:
 			if !ok {
 				// Channel closed without reason
-				slog.Warn("subscription closed (no reason)", "pubkey", shorten.ID(c.pubkey), "url", url)
+				slog.Warn("subscription closed (no reason)", "pubkey", shorten.ID(c.pubkey), "relay_host", url)
 				return
 			}
-			slog.Info("subscription CLOSED received", "pubkey", shorten.ID(c.pubkey), "url", url, "reason", reason)
+			slog.Info("subscription CLOSED received", "pubkey", shorten.ID(c.pubkey), "relay_host", url, "reason", reason)
 
 			// Check if it's an auth-related rejection
 			reasonLower := strings.ToLower(reason)
@@ -543,7 +543,7 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 				if sub == nil {
 					return
 				}
-				slog.Info("subscribed after auth", "pubkey", shorten.ID(c.pubkey), "url", url)
+				slog.Info("subscribed after auth", "pubkey", shorten.ID(c.pubkey), "relay_host", url)
 				stored = true
 				// Continue the loop with new subscription
 				continue
@@ -554,11 +554,11 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 		case ev, ok := <-sub.Events:
 			if !ok {
 				// Events channel closed
-				slog.Warn("subscription events closed", "pubkey", shorten.ID(c.pubkey), "url", url)
+				slog.Warn("subscription events closed", "pubkey", shorten.ID(c.pubkey), "relay_host", url)
 				return
 			}
 			if stored && time.Since(ev.CreatedAt.Time()) > storedRequestMaxAge {
-				slog.Info("stale stored event skipped", "event_id", ev.ID, "created", ev.CreatedAt.Time().Format(time.RFC3339), "url", url)
+				slog.Info("stale stored event skipped", "event_id", ev.ID, "created", ev.CreatedAt.Time().Format(time.RFC3339), "relay_host", url)
 				continue
 			}
 			safe.Do("handling a relay event", func() { handler(ev, url) })
@@ -569,14 +569,14 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 // authAndRetrySubscribe authenticates and retries subscription
 func (c *KeyRelayClient) authAndRetrySubscribe(ctx context.Context, url string, relay *nostr.Relay, filters nostr.Filters) *nostr.Subscription {
 	if err := c.authenticateRelay(ctx, relay); err != nil {
-		slog.Warn("auth failed", "pubkey", shorten.ID(c.pubkey), "url", url, "error", err)
+		slog.Warn("auth failed", "pubkey", shorten.ID(c.pubkey), "relay_host", url, "error", err)
 		return nil
 	}
-	slog.Info("authenticated", "pubkey", shorten.ID(c.pubkey), "url", url)
+	slog.Info("authenticated", "pubkey", shorten.ID(c.pubkey), "relay_host", url)
 
 	sub, err := relay.Subscribe(ctx, filters)
 	if err != nil {
-		slog.Warn("subscribe failed after auth", "pubkey", shorten.ID(c.pubkey), "url", url, "error", err)
+		slog.Warn("subscribe failed after auth", "pubkey", shorten.ID(c.pubkey), "relay_host", url, "error", err)
 		return nil
 	}
 	return sub
@@ -703,7 +703,7 @@ func (c *KeyRelayClient) reconnectAndSubscribe(ctx context.Context, l *listening
 		if relay == nil {
 			dialed, err := c.dialer.dial(ctx, url)
 			if err != nil {
-				slog.Debug("reconnect failed", "pubkey", shorten.ID(c.pubkey), "url", url, "error", err)
+				slog.Debug("reconnect failed", "pubkey", shorten.ID(c.pubkey), "relay_host", url, "error", err)
 				l.forget(url)
 				all = false
 				continue
@@ -711,7 +711,7 @@ func (c *KeyRelayClient) reconnectAndSubscribe(ctx context.Context, l *listening
 			if relay = c.storeRelay(url, dialed); relay == nil {
 				return true // client disconnected
 			}
-			slog.Info("reconnected relay", "pubkey", shorten.ID(c.pubkey), "url", url)
+			slog.Info("reconnected relay", "pubkey", shorten.ID(c.pubkey), "relay_host", url)
 		}
 		go c.listen(ctx, l, url, relay, filters, handler, onConfirmed)
 	}
