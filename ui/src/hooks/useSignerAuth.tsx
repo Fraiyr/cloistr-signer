@@ -32,6 +32,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { clearSharedSession, KEEPALIVE_INTERVAL_MS } from '@cloistr/ui';
 import apiClient from '../api/client';
 import { runRefreshTick } from '../lib/sessionRefresh';
+import { signedOutElsewhere } from '../lib/signedOutElsewhere';
 import { unlockShareStorage, lockShareStorage } from '../lib/frostStorage';
 import type { User, LoginRequest, RegisterRequest } from '../types/api';
 
@@ -262,6 +263,15 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
     lockShareStorage();
     clearAuthState();
   }, [clearAuthState]);
+  // Another tab of this page signed this account out or deleted it: this one
+  // must not go on showing the account.
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (signedOutElsewhere(e, STORAGE_KEYS.USER, shownAccountRef.current)) forgetSignIn();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [forgetSignIn]);
   const [farewell, setFarewell] = useState(false);
   const accountDeleted = useCallback(() => {
     // The other apps' open pages watch these cookies and sign out with them.
