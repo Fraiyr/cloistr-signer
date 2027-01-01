@@ -1779,18 +1779,16 @@ func (ps *PostgresStorage) updateUserRow(ctx context.Context, query string, args
 }
 
 func (ps *PostgresStorage) DeleteUser(ctx context.Context, id string) error {
-	result, err := ps.db.ExecContext(ctx, `DELETE FROM signer_web_accounts WHERE id = $1`, id)
-	if err != nil {
-		return err
-	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if rows == 0 {
+	found, err := deleteUserTx(ctx, ps.db, id, "$1", true)
+	if err == nil && !found {
 		return ErrUserNotFound
 	}
-	return nil
+	return err
+}
+
+func (ps *PostgresStorage) CheckDeleteUser(ctx context.Context, id string) error {
+	_, err := deleteUserTx(ctx, ps.db, id, "$1", false)
+	return err
 }
 
 func (ps *PostgresStorage) ConsumeBackupCode(ctx context.Context, userID, hashedCode string) (bool, error) {

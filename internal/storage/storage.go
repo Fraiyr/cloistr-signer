@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -630,7 +631,11 @@ type Storage interface {
 	// returns when each user last did, if after since. Every replica reads them.
 	RecordSignOut(ctx context.Context, userID string) error
 	SignOuts(ctx context.Context, since time.Time) (map[string]time.Time, error)
+	// DeleteUser deletes the account with all its keys, threshold keys included:
+	// everything or, on an error, nothing. CheckDeleteUser tells whether it would
+	// work, and changes nothing.
 	DeleteUser(ctx context.Context, id string) error
+	CheckDeleteUser(ctx context.Context, id string) error
 	IncrementFailedLogins(ctx context.Context, userID string) error
 	// ConsumeBackupCode removes one hashed backup code if it is still stored
 	// and counts it used, touching no other column (a full UpdateUser here
@@ -1098,7 +1103,10 @@ func (m *MemoryStorage) GetKeyPrevCiphertext(ctx context.Context, keyID string) 
 func (m *MemoryStorage) DeleteKey(ctx context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.deleteKeyLocked(id)
+}
 
+func (m *MemoryStorage) deleteKeyLocked(id string) error {
 	key, exists := m.keys[id]
 	if !exists {
 		return ErrKeyNotFound
@@ -1729,6 +1737,8 @@ func (m *MemoryStorage) UpdateUser(ctx context.Context, user *User) error {
 	return nil
 }
 
+func (m *MemoryStorage) CheckDeleteUser(ctx context.Context, id string) error { return nil }
+
 func (m *MemoryStorage) DeleteUser(ctx context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1738,6 +1748,16 @@ func (m *MemoryStorage) DeleteUser(ctx context.Context, id string) error {
 		return ErrUserNotFound
 	}
 
+	for _, k := range m.frostKeys {
+		if k.OwnerID == id {
+			_ = m.deleteFrostKeyLocked(k.ID)
+		}
+	}
+	for _, k := range m.keys {
+		if k.OwnerID == id {
+			_ = m.deleteKeyLocked(k.ID)
+		}
+	}
 	delete(m.users, id)
 	delete(m.usersByUsername, user.Username)
 	if user.Email != "" {
@@ -2307,7 +2327,10 @@ func (m *MemoryStorage) ListFrostKeysByOwner(ctx context.Context, ownerID string
 func (m *MemoryStorage) DeleteFrostKey(ctx context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.deleteFrostKeyLocked(id)
+}
 
+func (m *MemoryStorage) deleteFrostKeyLocked(id string) error {
 	key, exists := m.frostKeys[id]
 	if !exists {
 		return ErrFrostKeyNotFound
@@ -2951,4 +2974,33 @@ func (m *MemoryStorage) CompleteFrostMigration(ctx context.Context, share *Frost
 	m.putKey(key)
 	delete(m.keyPrevCiphertext, share.KeyID)
 	return nil
+}
+
+// deleteUserTx deletes an account and its keys in one transaction and reports
+// whether the account was there. With commit false it only proves that the
+// deletion works. ph is the placeholder of the database.
+func deleteUserTx(ctx context.Context, db *sql.DB, id, ph string, commit bool) (found bool, err error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var rows int64
+	for _, q := range []string{
+		`DELETE FROM signer_frost_keys WHERE owner_id = ` + ph, // no cascade; the shares have one
+		`DELETE FROM signer_keys WHERE owner_id = ` + ph,
+		`DELETE FROM signer_web_accounts WHERE id = ` + ph,
+	} {
+		res, err := tx.ExecContext(ctx, q, id)
+		if err != nil {
+			return false, err
+		}
+		if rows, err = res.RowsAffected(); err != nil {
+			return false, err
+		}
+	}
+	if !commit {
+		return rows > 0, nil
+	}
+	return rows > 0, tx.Commit()
 }

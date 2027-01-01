@@ -1838,7 +1838,7 @@ func (ss *SQLiteStorage) GetUser(ctx context.Context, id string) (*User, error) 
 		Scan(&user.ID, &user.Username, &email, &user.PasswordHash, &mfaEnabled, &mfaSecret, &backupCodes, &backupCodesUsed,
 			&failedAttempts, &lockedUntil, &createdAt, &lastLoginAt, &lastLoginIP)
 	if err == sql.ErrNoRows {
-		return nil, errors.New("user not found")
+		return nil, ErrUserNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -1886,7 +1886,7 @@ func (ss *SQLiteStorage) GetUserByUsername(ctx context.Context, username string)
 		Scan(&user.ID, &user.Username, &email, &user.PasswordHash, &mfaEnabled, &mfaSecret, &backupCodes, &backupCodesUsed,
 			&failedAttempts, &lockedUntil, &createdAt, &lastLoginAt, &lastLoginIP)
 	if err == sql.ErrNoRows {
-		return nil, errors.New("user not found")
+		return nil, ErrUserNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -2033,7 +2033,12 @@ func (ss *SQLiteStorage) updateUserRow(ctx context.Context, query string, args .
 }
 
 func (ss *SQLiteStorage) DeleteUser(ctx context.Context, id string) error {
-	_, err := ss.db.ExecContext(ctx, `DELETE FROM signer_web_accounts WHERE id = ?`, id)
+	_, err := deleteUserTx(ctx, ss.db, id, "?", true)
+	return err
+}
+
+func (ss *SQLiteStorage) CheckDeleteUser(ctx context.Context, id string) error {
+	_, err := deleteUserTx(ctx, ss.db, id, "?", false)
 	return err
 }
 
