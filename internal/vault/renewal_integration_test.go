@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -97,4 +98,55 @@ func TestIntegration_MaxTTLTokenReportedInvalid(t *testing.T) {
 		time.Sleep(500 * time.Millisecond)
 	}
 	t.Fatalf("token past its max TTL still reported as %+v", c.TokenStatus())
+}
+
+// The hard end of a userpass role beats its period, also for a role that got it
+// later without a new password.
+func TestIntegration_HardMaxEndsARenewedToken(t *testing.T) {
+	addr, root := devVault(t)
+	do := func(method, path, token, body string) []byte {
+		t.Helper()
+		req, _ := http.NewRequest(method, addr+"/v1/"+path, strings.NewReader(body))
+		req.Header.Set("X-Vault-Token", token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return out
+	}
+	do("POST", "sys/auth/userpass", root, `{"type":"userpass"}`) // may be there already
+	role := `"token_policies":["default"],"token_ttl":"6s","token_period":"6s"`
+	do("POST", "auth/userpass/users/hardmax", root, `{"password":"x",`+role+`}`)
+	login := func() string {
+		var out struct {
+			Auth struct {
+				ClientToken string `json:"client_token"`
+			}
+		}
+		if err := json.Unmarshal(do("POST", "auth/userpass/login/hardmax", "", `{"password":"x"}`), &out); err != nil || out.Auth.ClientToken == "" {
+			t.Fatalf("login: %v", err)
+		}
+		return out.Auth.ClientToken
+	}
+	without := login()
+	do("POST", "auth/userpass/users/hardmax", root, `{`+role+`,"token_explicit_max_ttl":15}`)
+	with := login()
+	c, err := NewClient(&Config{Address: addr, Token: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	died := time.Duration(0)
+	for start := time.Now(); time.Since(start) < 24*time.Second; time.Sleep(2 * time.Second) {
+		if _, err := c.RenewToken(t.Context(), without); err != nil {
+			t.Fatalf("the control died: %v; the test proves nothing", err)
+		}
+		if _, err := c.RenewToken(t.Context(), with); err != nil && died == 0 {
+			died = time.Since(start)
+		}
+	}
+	if died == 0 || died < 10*time.Second {
+		t.Errorf("a token with a hard end of 15 s died after %v (0 = never)", died)
+	}
 }

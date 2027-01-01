@@ -89,6 +89,11 @@ func (a *frostEncryptorAdapter) Decrypt(ciphertext []byte) ([]byte, error) {
 // `vault error (status 403): ...`, formatted by the client wrappers in
 // internal/vault/vault.go. String match is sufficient — the wrapper is the
 // only source of that text.
+// passwordNeeded: a sign-in that lasts longer than its Vault token (31 days, see
+// vault.userTokenHardMax) goes on signing, but cannot store a new key. Not a 401:
+// the sign-in itself is fine.
+const passwordNeeded = "you have been signed in for a long time, and storing a new key needs your password again: please sign out, sign in with your password, and try once more"
+
 func isVaultForbidden(err error) bool {
 	if err == nil {
 		return false
@@ -832,6 +837,11 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	vaultEncryptor := h.getUserVaultEncryptor(r.Context(), claims)
 	if vaultEncryptor != nil {
 		encrypted, err := vaultEncryptor.Encrypt(privateKey)
+		if isVaultForbidden(err) {
+			slog.Info("key not stored: the sign-in's vault token has ended", "user_id", claims.UserID)
+			h.errorResponseCode(w, http.StatusConflict, "password_needed", passwordNeeded)
+			return
+		}
 		if err != nil {
 			slog.Error("failed to encrypt private key with vault", "error", err, "user_id", claims.UserID)
 			h.errorResponse(w, http.StatusInternalServerError, "failed to encrypt key")
@@ -948,6 +958,11 @@ func (h *Handler) handleCreateProxyKey(w http.ResponseWriter, r *http.Request, r
 	vaultEncryptor := h.getUserVaultEncryptor(r.Context(), claims)
 	if vaultEncryptor != nil {
 		encrypted, err := vaultEncryptor.Encrypt(localPrivateKey)
+		if isVaultForbidden(err) {
+			slog.Info("key not stored: the sign-in's vault token has ended", "user_id", claims.UserID)
+			h.errorResponseCode(w, http.StatusConflict, "password_needed", passwordNeeded)
+			return
+		}
 		if err != nil {
 			slog.Error("failed to encrypt private key with vault", "error", err, "user_id", claims.UserID)
 			h.errorResponse(w, http.StatusInternalServerError, "failed to encrypt key")
@@ -4075,6 +4090,15 @@ func (h *Handler) StartUserTokenRenewal(ctx context.Context) {
 // That session's keys stay undecryptable until the user logs in again, which is
 // the one path that holds a password. The 403 is logged per user so the
 // condition is visible in logs rather than only as a failed sign.
+// endedSessions is a store that keeps an ended session until its Vault token is
+// taken care of. Stores without it delete ended sessions themselves; their tokens
+// end a day later, for want of renewal.
+type endedSessions interface {
+	// TakeEndedUserSessions removes the user's sessions that ran out and returns
+	// them. Each is returned to one caller only.
+	TakeEndedUserSessions(ctx context.Context, userID string) ([]*storage.UserSession, error)
+}
+
 func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 	if h.vaultClient == nil {
 		return
@@ -4086,7 +4110,7 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 		return
 	}
 
-	var migrated, renewed, expired, refusedEarly, failed, skippedDead int32
+	var migrated, renewed, expired, refusedEarly, failed, skippedDead, endedCount int32
 	sem := make(chan struct{}, h.vaultRefreshConcurrency())
 	var wg sync.WaitGroup
 	for _, user := range users {
@@ -4099,12 +4123,22 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 
 			// Migrate the role first so the NEXT token this user is issued is
 			// periodic. Existing tokens keep the ceiling they were minted with.
-			changed, err := h.vaultClient.EnsureUserpassPeriodic(ctx, user.ID)
+			changed, err := h.vaultClient.EnsureUserpassTokenLife(ctx, user.ID)
 			if err != nil {
-				slog.Warn("userpass periodic migration failed", "user_id", user.ID, "error", err)
+				slog.Warn("userpass token life migration failed", "user_id", user.ID, "error", err)
 			} else if changed {
 				atomic.AddInt32(&migrated, 1)
-				slog.Info("userpass role migrated to periodic token", "user_id", user.ID)
+				slog.Info("userpass role migrated to the current token life", "user_id", user.ID)
+			}
+
+			// A sign-in that ran out takes its token with it; nobody else would.
+			if ended, ok := h.storage.(endedSessions); ok {
+				over, err := ended.TakeEndedUserSessions(ctx, user.ID)
+				if err != nil {
+					slog.Warn("could not collect ended sign-ins", "user_id", user.ID, "error", err)
+				}
+				atomic.AddInt32(&endedCount, int32(len(over)))
+				h.revokeVaultTokens(ctx, over)
 			}
 
 			// ListUserSessions already excludes expired sessions, so no Vault
@@ -4174,6 +4208,7 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 		"refused_early", refusedEarly,
 		"renew_failures", failed,
 		"skipped_dead", skippedDead,
+		"ended_sign_ins", endedCount,
 	)
 }
 

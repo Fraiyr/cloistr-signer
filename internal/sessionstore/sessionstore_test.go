@@ -79,7 +79,7 @@ func TestGet_ExpiredViaTTL(t *testing.T) {
 	if err := s.CreateUserSession(ctx, in); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	mr.FastForward(31 * time.Second) // key TTL elapses
+	mr.FastForward(31*time.Second + endedKeep) // key TTL elapses
 	if _, err := s.GetUserSession(ctx, in.ID); err != storage.ErrSessionNotFound {
 		t.Errorf("expired session should be NotFound, got %v", err)
 	}
@@ -347,5 +347,45 @@ func TestVaultToken_ReadInBothForms(t *testing.T) {
 	}
 	if one, err = s.GetUserSession(ctx, in.ID); err != nil || one.VaultTokenDeadAt == nil {
 		t.Errorf("the note for this token was lost: %+v, %v", one, err)
+	}
+}
+
+// A sign-in that ran out is invisible at once, but kept until somebody takes it to
+// revoke its Vault token: one caller, once.
+func TestTakeEndedUserSessions(t *testing.T) {
+	s, mr := newTestStore(t)
+	ctx := context.Background()
+	create := func(id string, left time.Duration) {
+		t.Helper()
+		in := sampleSession()
+		in.ID, in.VaultToken, in.ExpiresAt = id, "token-"+id, time.Now().Add(left)
+		if err := s.CreateUserSession(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create("live", time.Hour)
+	if early, err := s.TakeEndedUserSessions(ctx, "user-1"); err != nil || len(early) != 0 {
+		t.Fatalf("taken before its end: %v, %v", early, err)
+	}
+	create("ended", -time.Second)
+	if _, err := s.GetUserSession(ctx, "ended"); err != storage.ErrSessionNotFound {
+		t.Errorf("an ended session was read: %v", err)
+	}
+	// Listing must not make it forgotten.
+	if list, err := s.ListUserSessions(ctx, "user-1"); err != nil || len(list) != 1 || list[0].ID != "live" {
+		t.Errorf("list: %v, %v", list, err)
+	}
+	if ttl := mr.TTL(sessPrefix + "ended"); ttl <= 0 || ttl > endedKeep+time.Minute {
+		t.Errorf("an ended session is kept for %v", ttl)
+	}
+	took, err := s.TakeEndedUserSessions(ctx, "user-1")
+	if err != nil || len(took) != 1 || took[0].VaultToken != "token-ended" {
+		t.Fatalf("took %v, %v", took, err)
+	}
+	if again, err := s.TakeEndedUserSessions(ctx, "user-1"); err != nil || len(again) != 0 {
+		t.Errorf("taken twice: %v, %v", again, err)
+	}
+	if mr.Exists(sessPrefix+"ended") || !mr.Exists(sessPrefix+"live") {
+		t.Error("the wrong session is gone")
 	}
 }

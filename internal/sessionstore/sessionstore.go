@@ -31,7 +31,11 @@ const (
 	userPrefix   = "signer:usess:" // userPrefix+<userID> -> SET of session IDs
 	userIndexTTL = 31 * 24 * time.Hour
 	opTimeout    = 3 * time.Second
-	connTimeout  = 5 * time.Second
+	// endedKeep is how long a session stays after its end, for the signer to
+	// revoke its Vault token (TakeEndedUserSessions, every six hours). Reads do
+	// not return it meanwhile.
+	endedKeep   = 24 * time.Hour
+	connTimeout = 5 * time.Second
 )
 
 // Store is a storage.Storage whose user-session methods are served by Dragonfly.
@@ -133,12 +137,12 @@ func (s *Store) CreateUserSession(ctx context.Context, session *storage.UserSess
 		return fmt.Errorf("marshal session: %w", err)
 	}
 	pipe := s.rdb.TxPipeline()
-	pipe.Set(ctx, s.sessKey(session.ID), data, ttl)
+	pipe.Set(ctx, s.sessKey(session.ID), data, ttl+endedKeep)
 	pipe.SAdd(ctx, s.userKey(session.UserID), session.ID)
 	if _, err = pipe.Exec(ctx); err != nil {
 		return err
 	}
-	return s.raiseIndexTTL(ctx, session.UserID, max(userIndexTTL, ttl))
+	return s.raiseIndexTTL(ctx, session.UserID, max(userIndexTTL, ttl+endedKeep))
 }
 
 // raiseIndexTTL makes the user's session index live at least `want`, never
@@ -210,8 +214,7 @@ func (s *Store) ListUserSessions(ctx context.Context, userID string) ([]*storage
 				continue
 			}
 			if now.After(r.ExpiresAt) {
-				stale = append(stale, id)
-				continue
+				continue // stays in the index for TakeEndedUserSessions
 			}
 			sessions = append(sessions, s.session(r))
 		}
@@ -220,6 +223,44 @@ func (s *Store) ListUserSessions(ctx context.Context, userID string) ([]*storage
 		_ = s.rdb.SRem(ctx, s.userKey(userID), toAny(stale)...).Err()
 	}
 	return sessions, nil
+}
+
+// TakeEndedUserSessions removes the user's sessions that ran out and returns them.
+// Deleting decides who gets one: with two replicas asking, one of them.
+func (s *Store) TakeEndedUserSessions(ctx context.Context, userID string) ([]*storage.UserSession, error) {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	ids, err := s.rdb.SMembers(ctx, s.userKey(userID)).Result()
+	if err != nil {
+		return nil, err
+	}
+	var ended []*storage.UserSession
+	for batch := range slices.Chunk(ids, 500) {
+		keys := make([]string, len(batch))
+		for i, id := range batch {
+			keys[i] = s.sessKey(id)
+		}
+		values, err := s.rdb.MGet(ctx, keys...).Result()
+		if err != nil {
+			return ended, err
+		}
+		for i, id := range batch {
+			data, ok := values[i].(string)
+			var r sessionRecord
+			if !ok || json.Unmarshal([]byte(data), &r) != nil || !time.Now().After(r.ExpiresAt) {
+				continue
+			}
+			n, err := s.rdb.Del(ctx, keys[i]).Result()
+			if err != nil {
+				return ended, err
+			}
+			_ = s.rdb.SRem(ctx, s.userKey(userID), id).Err()
+			if n == 1 {
+				ended = append(ended, s.session(r))
+			}
+		}
+	}
+	return ended, nil
 }
 
 // GetLatestUserSessionWithVaultToken returns the most recently created
@@ -289,7 +330,7 @@ func (s *Store) ExtendUserSession(ctx context.Context, id string, expiresAt time
 		ttl = time.Minute
 	}
 	// XX: a session signed out since the read must not come back.
-	ok, err := s.rdb.SetXX(ctx, s.sessKey(id), data, ttl).Result()
+	ok, err := s.rdb.SetXX(ctx, s.sessKey(id), data, ttl+endedKeep).Result()
 	if err != nil {
 		return err
 	}
@@ -299,7 +340,7 @@ func (s *Store) ExtendUserSession(ctx context.Context, id string, expiresAt time
 	if err := s.rdb.SAdd(ctx, s.userKey(sess.UserID), id).Err(); err != nil {
 		return err
 	}
-	return s.raiseIndexTTL(ctx, sess.UserID, ttl+24*time.Hour)
+	return s.raiseIndexTTL(ctx, sess.UserID, ttl+endedKeep+24*time.Hour)
 }
 
 func (s *Store) getRaw(ctx context.Context, id string) (*storage.UserSession, error) {

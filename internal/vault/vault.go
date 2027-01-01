@@ -848,6 +848,13 @@ func (c *Client) CreateTransitKey(ctx context.Context, keyName string) error {
 // observed as "startup vault restore complete users_restored=0" with 8 users.
 const userpassTokenPeriod = "24h"
 
+// userTokenHardMax ends a user's token for good, renewed or not: a day longer
+// than the longest fixed sign-in. Without it a stolen token could be renewed for
+// ever. Vault enforces it for periodic tokens as well. An "until I sign out"
+// sign-in can last longer: it goes on signing from its seal, and what needs the
+// token then asks for the password.
+const userTokenHardMax = 31 * 24 * time.Hour
+
 // CreateUserpassAccount creates a new userpass auth account for a user
 func (c *Client) CreateUserpassAccount(ctx context.Context, username, password string, policies []string) error {
 	path := fmt.Sprintf("auth/userpass/users/%s", username)
@@ -858,6 +865,8 @@ func (c *Client) CreateUserpassAccount(ctx context.Context, username, password s
 		"token_ttl":      userpassTokenPeriod,
 		"token_period":   userpassTokenPeriod,
 		"token_policies": policies,
+
+		"token_explicit_max_ttl": int(userTokenHardMax.Seconds()),
 	}
 
 	body, err := json.Marshal(payload)
@@ -887,7 +896,8 @@ func (c *Client) CreateUserpassAccount(ctx context.Context, username, password s
 	return nil
 }
 
-// EnsureUserpassPeriodic migrates an EXISTING userpass role to periodic tokens.
+// EnsureUserpassTokenLife migrates an EXISTING userpass role to periodic tokens
+// that end for good after userTokenHardMax.
 // Roles created before userpassTokenPeriod carry token_max_ttl 72h, a hard
 // ceiling Vault applies no matter how often a token is renewed, so renewal
 // alone cannot keep those users' tokens alive for a 30-day session.
@@ -902,7 +912,7 @@ func (c *Client) CreateUserpassAccount(ctx context.Context, username, password s
 // Returns true when the role was actually changed. Note this only affects
 // tokens minted from now on; a token already issued keeps the ceiling it was
 // born with, so existing users still need one more login to get a periodic one.
-func (c *Client) EnsureUserpassPeriodic(ctx context.Context, username string) (bool, error) {
+func (c *Client) EnsureUserpassTokenLife(ctx context.Context, username string) (bool, error) {
 	path := fmt.Sprintf("auth/userpass/users/%s", username)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", c.address+"/v1/"+path, nil)
@@ -931,14 +941,15 @@ func (c *Client) EnsureUserpassPeriodic(ctx context.Context, username string) (b
 			TokenPolicies []string `json:"token_policies"`
 			Policies      []string `json:"policies"`
 			TokenPeriod   int      `json:"token_period"`
+			HardMax       int      `json:"token_explicit_max_ttl"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&read); err != nil {
 		return false, fmt.Errorf("failed to decode userpass account: %w", err)
 	}
 
-	if read.Data.TokenPeriod > 0 {
-		return false, nil // already periodic
+	if read.Data.TokenPeriod > 0 && read.Data.HardMax == int(userTokenHardMax.Seconds()) {
+		return false, nil
 	}
 
 	policies := read.Data.TokenPolicies
@@ -957,6 +968,8 @@ func (c *Client) EnsureUserpassPeriodic(ctx context.Context, username string) (b
 		"token_ttl":      userpassTokenPeriod,
 		"token_period":   userpassTokenPeriod,
 		"token_max_ttl":  0, // clear the 72h ceiling; the period supersedes it
+
+		"token_explicit_max_ttl": int(userTokenHardMax.Seconds()),
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
