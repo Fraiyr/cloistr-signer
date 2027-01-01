@@ -61,3 +61,14 @@ describe('ApiClient names the account it shows', () => {
     expect(taken).toHaveBeenCalledTimes(times);
   });
 });
+
+describe('sign out everywhere', () => {
+  it('asks the server to disconnect the apps only when told to', async () => {
+    const mock = vi.fn(async () => new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', mock);
+    await apiClient.logoutEverywhere();
+    await apiClient.logoutEverywhere(true);
+    const urls = (mock.mock.calls as unknown as [string][]).map(([url]) => url);
+    expect(urls).toEqual(['/api/v1/users/logout', '/api/v1/users/logout?apps=disconnect']);
+  });
+});

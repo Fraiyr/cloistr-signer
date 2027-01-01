@@ -58,7 +58,9 @@ export interface SignerAuthContextValue extends SignerAuthState {
   /** Sign out of this session only and clear local state */
   logout: () => Promise<void>;
   /** Sign out of every session of the account and clear local state */
-  logoutEverywhere: () => Promise<void>;
+  logoutEverywhere: (disconnectApps?: boolean) => Promise<void>;
+  /** Clear local state only, once the account itself is deleted */
+  forgetSignIn: () => void;
   /** Whether user is authenticated with signer backend */
   isAuthenticated: boolean;
   /** Clear error state */
@@ -122,6 +124,7 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
   const shownAccountRef = useRef<string | null>(null);
   // Someone else signed in in this browser: the page is taken down.
   const [otherAccount, setOtherAccount] = useState(false);
+  const [logoutFailed, setLogoutFailed] = useState(false);
   // Bumped when a sign-in changes the person, to rebuild the page from nothing.
   const [pageEpoch, setPageEpoch] = useState(0);
   const queryClient = useQueryClient();
@@ -250,21 +253,29 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
     }
   }, [saveAuthState]);
 
-  const signOut = useCallback(async (everywhere: boolean) => {
-    try {
-      await (everywhere ? apiClient.logoutEverywhere() : apiClient.logout());
-    } catch (err) {
-      // This page can always forget its own sign-in. But "everywhere" that did
-      // not happen must not look as if it had: stay, and let the page say so.
-      if (everywhere) throw err;
-    }
+  /** Forget this page's sign-in without asking the server (the account is gone). */
+  const forgetSignIn = useCallback(() => {
     // Drop the KEK from memory BEFORE clearing auth state. Order matters:
     // a malicious logout race could otherwise still see the KEK active.
     lockShareStorage();
     clearAuthState();
   }, [clearAuthState]);
-  const logout = useCallback(() => signOut(false), [signOut]);
-  const logoutEverywhere = useCallback(() => signOut(true), [signOut]);
+  // A sign-out that did not happen must not look as if it had: the page stays,
+  // and says so.
+  const logout = useCallback(async () => {
+    setLogoutFailed(false);
+    try {
+      await apiClient.logout();
+    } catch {
+      setLogoutFailed(true);
+      return;
+    }
+    forgetSignIn();
+  }, [forgetSignIn]);
+  const logoutEverywhere = useCallback(async (disconnectApps = false) => {
+    await apiClient.logoutEverywhere(disconnectApps);
+    forgetSignIn();
+  }, [forgetSignIn]);
 
   const clearError = useCallback(() => {
     setError(null);
@@ -427,6 +438,7 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
     register,
     logout,
     logoutEverywhere,
+    forgetSignIn,
     isAuthenticated: (!!token || sessionMode) && !!user,
     clearError,
     showLoginModal,
@@ -445,6 +457,7 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
     register,
     logout,
     logoutEverywhere,
+    forgetSignIn,
     clearError,
     showLoginModal,
     hideLoginModal,
@@ -454,6 +467,11 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
 
   return (
     <SignerAuthContext.Provider value={value}>
+      {logoutFailed && !otherAccount && (
+        <div className="auth-error" role="alert" style={{ margin: '12px', textAlign: 'center' }}>
+          You are still signed in: signing out did not work. Please try again.
+        </div>
+      )}
       {otherAccount ? <OtherAccountNotice /> : <Fragment key={pageEpoch}>{children}</Fragment>}
     </SignerAuthContext.Provider>
   );

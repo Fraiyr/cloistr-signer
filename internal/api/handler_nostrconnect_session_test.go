@@ -111,6 +111,7 @@ func TestHandleNostrConnectSession_MethodNotAllowed(t *testing.T) {
 func TestHandleNostrConnectSession_ConsentRequired(t *testing.T) {
 	h, store := testHandler(t)
 	key := seedUserAndKey(t, store)
+	unlockKey(h, key)
 	// Opt into friction: this key requires explicit approval for new apps.
 	key.RequireApproval = true
 	if err := store.UpdateKey(context.Background(), key); err != nil {
@@ -201,6 +202,7 @@ func TestHandleNostrConnectSession_OptOutAutoApprove(t *testing.T) {
 func TestHandleNostrConnectSession_FirstTimeApproval(t *testing.T) {
 	h, store := testHandler(t)
 	key := seedUserAndKey(t, store)
+	unlockKey(h, key)
 
 	body, _ := json.Marshal(map[string]interface{}{
 		"uri":     validNostrConnectURI(testClientPubkey, "wss://relay.cloistr.xyz", "TestApp"),
@@ -265,6 +267,7 @@ func TestHandleNostrConnectSession_FirstTimeApproval(t *testing.T) {
 func TestHandleNostrConnectSession_SilentReauth(t *testing.T) {
 	h, store := testHandler(t)
 	key := seedUserAndKey(t, store)
+	unlockKey(h, key)
 
 	// Pre-record consent (simulates a prior first-time approval).
 	store.RecordAppConsent(context.Background(), testUserIDSess, testClientPubkey, "TestApp")

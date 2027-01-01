@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -332,6 +333,16 @@ func TestDeleteAccount_RowHasItsOwnTime(t *testing.T) {
 	assertAccountGone(t, h, key)
 	if pending, _ := h.storage.ListRetainedDeletions(t.Context()); len(res.Retained) != 2 || len(pending) != 2 {
 		t.Errorf("retained %v, noted %d; want the login and the transit key", res.Retained, len(pending))
+	}
+}
+
+// The person hears what became of their sign-in when the last step fails.
+func TestSelfDelete_RowFailureSaysSignedOut(t *testing.T) {
+	h, fs, _, _ := deletionFixture(t)
+	fs.fail["user"] = errors.New("db down")
+	resp, body, err := selfDeleteOverHTTP(t, h, 100*time.Millisecond)
+	if err != nil || resp.StatusCode != http.StatusInternalServerError || !strings.Contains(string(body), "you were signed out. Sign in and try again") {
+		t.Fatalf("answer %s, %v", body, err)
 	}
 }
 

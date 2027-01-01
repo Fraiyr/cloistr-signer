@@ -92,13 +92,24 @@ func vaultCall(ctx context.Context, del func(context.Context) error) error {
 // retainedSweepEvery is how often the server retries retained deletions.
 const retainedSweepEvery = time.Hour
 
+// retainedNoteYoung is far longer than any deletion runs. A variable for the tests.
+var retainedNoteYoung = 10 * time.Minute
+
+// errDeleteSignedOut: the account is still there, but its sign-ins are not.
+var errDeleteSignedOut = errors.New("signed out, account not deleted")
+
 // errDeleteRefused: the deletion cannot work, and nothing has been removed.
 var errDeleteRefused = errors.New("account cannot be deleted now")
 
-func (h *Handler) deleteFailed(w http.ResponseWriter, err error) {
+// deleteFailed answers a deletion that did not finish. signedOut is what to say if the
+// account is still there and its sign-ins are not.
+func (h *Handler) deleteFailed(w http.ResponseWriter, err error, signedOut string) {
 	msg := "account deletion did not complete; please try again"
 	if errors.Is(err, errDeleteRefused) {
 		msg = "the account could not be deleted, and nothing was removed; please try again later"
+	}
+	if errors.Is(err, errDeleteSignedOut) {
+		msg = signedOut
 	}
 	h.errorResponse(w, http.StatusInternalServerError, msg)
 }
@@ -111,8 +122,7 @@ func transitObject(userID string) string {
 	return "transit/keys/" + vault.UserTransitKeyName(userID)
 }
 
-func (h *Handler) deleteAccount(ctx context.Context, userID string) (accountDeleteResult, error) {
-	var res accountDeleteResult
+func (h *Handler) deleteAccount(ctx context.Context, userID string) (res accountDeleteResult, err error) {
 
 	// 0. Would the last step work? If not, the person keeps everything.
 	if err := h.storage.CheckDeleteUser(ctx, userID); err != nil {
@@ -123,6 +133,11 @@ func (h *Handler) deleteAccount(ctx context.Context, userID string) (accountDele
 	if err := h.storage.DeleteUserSessions(ctx, userID); err != nil {
 		return res, fmt.Errorf("revoke sessions: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("%w: %w", errDeleteSignedOut, err)
+		}
+	}()
 	// Seals go now, not with the account row: MemoryStorage has no cascade, and
 	// this also locks any key a seal restored on another replica.
 	h.revokeUserSeals(ctx, userID, "account deleted")
@@ -144,11 +159,14 @@ func (h *Handler) deleteAccount(ctx context.Context, userID string) (accountDele
 		h.signer.UnregisterKey(k.Pubkey)
 		h.forgetKeyLocation(ctx, k.Pubkey)
 	}
-	if h.forward != nil && len(keys) > 0 {
+	if h.forward != nil && len(keys)+len(threshold) > 0 {
 		// Best effort: the replica holding a key in memory drops it now;
 		// if this misses, it evicts on next use or restart.
 		pks := make([]string, 0, len(keys))
 		for _, k := range keys {
+			pks = append(pks, k.Pubkey)
+		}
+		for _, k := range threshold {
 			pks = append(pks, k.Pubkey)
 		}
 		h.forward.evictRemote(ctx, pks)
@@ -304,9 +322,14 @@ func (h *Handler) sweepRetainedDeletions(ctx context.Context) int {
 			continue // keep the record; try again next sweep
 		case accountExists:
 			// Recorded by a sign-in's failed or uncertain provisioning for an
-			// account that turned out to live on. Its objects are its own (the
+			// account that turned out to live on, or by a deletion whose row is
+			// still to go: a young note is left alone for that, on any pod. Its
+			// objects are its own (the
 			// transit key decrypts its stored keys): never delete them. An
 			// account deleted later is handled by its own deletion.
+			if time.Since(r.LastAttemptAt) < retainedNoteYoung {
+				continue
+			}
 			if err := h.storage.ClearRetainedDeletion(ctx, r.UserID, r.Object); err == nil {
 				slog.Info("retained deletion dropped: the account exists", "user_id", r.UserID, "object", r.Object)
 			}
@@ -370,7 +393,7 @@ func (h *Handler) handleSelfDelete(w http.ResponseWriter, r *http.Request, claim
 	res, err := h.deleteAccount(ctx, user.ID)
 	if err != nil {
 		slog.Error("self-service account deletion incomplete", "user_id", user.ID, "error", err)
-		h.deleteFailed(w, err)
+		h.deleteFailed(w, err, "Your account was not deleted, but you were signed out. Sign in and try again.")
 		return
 	}
 	h.jsonResponse(w, http.StatusOK, map[string]interface{}{"deleted": true, "retained": res.Retained})
@@ -396,7 +419,7 @@ func (h *Handler) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request, 
 	res, err := h.deleteAccount(ctx, userID)
 	if err != nil {
 		slog.Error("admin account deletion incomplete", "user_id", userID, "admin", claims.UserID, "error", err)
-		h.deleteFailed(w, err)
+		h.deleteFailed(w, err, "the account was not deleted, but its owner was signed out; please try again")
 		return
 	}
 	slog.Info("admin deleted account", "user_id", userID, "admin", claims.UserID)

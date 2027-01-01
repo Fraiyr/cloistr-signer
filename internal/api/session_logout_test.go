@@ -2,8 +2,11 @@ package api
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -133,7 +136,10 @@ func TestSessionLogout_ExpiredSessionsDoNotKeepKeysLoaded(t *testing.T) {
 // dead token still succeeds (sign-out is idempotent).
 func TestSessionLogout_ClearsCookiesAndIsIdempotent(t *testing.T) {
 	f := newTwoSessions(t)
-	rr := f.call(http.MethodPost, "/api/v1/users/session/logout", f.tokA)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/users/session/logout", nil)
+	req.AddCookie(&http.Cookie{Name: "auth_token", Value: f.tokA})
+	rr := httptest.NewRecorder()
+	f.h.handleSessionLogout(rr, req)
 	cleared := map[string]bool{}
 	for _, c := range rr.Result().Cookies() {
 		if c.MaxAge < 0 {
@@ -169,5 +175,107 @@ func TestLogout_StillSignsOutEverywhere(t *testing.T) {
 	}
 	if ok, _ := f.store.HasAppConsent(context.Background(), testUserID, "app-pubkey"); ok {
 		t.Fatalf("sign-out everywhere kept app consents")
+	}
+}
+
+// A sign-out everywhere locks the keys, but an app connected with a link works
+// again after the next sign-in, unless the person asks to disconnect the apps.
+func TestLogoutEverywhere_DisconnectsAppsOnlyWhenAsked(t *testing.T) {
+	ctx := context.Background()
+	for query, want := range map[string]int{"": 1, "?apps=disconnect": 0} {
+		t.Run("query "+query, func(t *testing.T) {
+			f := newTwoSessions(t)
+			if err := f.store.SetPermission(ctx, &storage.Permission{KeyID: sessionLogoutKey, UserPubkey: "linked-app", Methods: []string{"*"}}); err != nil {
+				t.Fatal(err)
+			}
+			if rr := f.call(http.MethodPost, "/api/v1/users/logout"+query, f.tokA); rr.Code != http.StatusOK {
+				t.Fatalf("logout: %d %s", rr.Code, rr.Body)
+			}
+			if perms, err := f.store.ListPermissions(ctx, sessionLogoutKey); err != nil || len(perms) != want {
+				t.Fatalf("grants left: %d (%v), want %d", len(perms), err, want)
+			}
+			if rr := f.call(http.MethodGet, "/api/v1/users/me", f.tokB); rr.Code != http.StatusUnauthorized {
+				t.Fatalf("other session: %d, want 401", rr.Code)
+			}
+		})
+	}
+}
+
+type noGrantDelete struct{ storage.Storage }
+
+func (noGrantDelete) DeletePermission(context.Context, string, string) error {
+	return errors.New("database down")
+}
+
+// If the apps cannot be disconnected the person stays signed in, so that they can
+// try again: a signed-out person could not.
+func TestLogoutEverywhere_AppsNotDisconnectedStaysSignedIn(t *testing.T) {
+	f := newTwoSessions(t)
+	if err := f.store.SetPermission(context.Background(), &storage.Permission{KeyID: sessionLogoutKey, UserPubkey: "linked-app", Methods: []string{"*"}}); err != nil {
+		t.Fatal(err)
+	}
+	f.h.storage = noGrantDelete{f.store}
+	rr := f.call(http.MethodPost, "/api/v1/users/logout?apps=disconnect", f.tokA)
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("logout: %d, want 500", rr.Code)
+	}
+	if len(rr.Result().Cookies()) != 0 {
+		t.Fatal("the cookie was touched though nobody was signed out")
+	}
+	if rr := f.call(http.MethodGet, "/api/v1/users/me", f.tokA); rr.Code != http.StatusOK {
+		t.Fatalf("own session: %d, want 200", rr.Code)
+	}
+}
+
+type slowGrantDelete struct{ storage.Storage }
+
+func (s slowGrantDelete) DeletePermission(ctx context.Context, key, app string) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(30 * time.Millisecond):
+		return s.Storage.DeletePermission(ctx, key, app)
+	}
+}
+
+// With more apps than one request can remove, the answer says how many are left,
+// and pressing again goes on from there until everything is done.
+func TestLogoutEverywhere_ManyAppsGoOnWhereItStopped(t *testing.T) {
+	old := disconnectAppsFor
+	disconnectAppsFor = 100 * time.Millisecond
+	t.Cleanup(func() { disconnectAppsFor = old })
+	f := newTwoSessions(t)
+	ctx := context.Background()
+	for i := range 8 {
+		if err := f.store.SetPermission(ctx, &storage.Permission{KeyID: sessionLogoutKey, UserPubkey: fmt.Sprintf("app-%d", i), Methods: []string{"*"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.h.storage = slowGrantDelete{f.store}
+	left := 8
+	for try := 1; ; try++ {
+		rr := f.call(http.MethodPost, "/api/v1/users/logout?apps=disconnect", f.tokA)
+		perms, _ := f.store.ListPermissions(ctx, sessionLogoutKey)
+		if rr.Code == http.StatusOK {
+			if len(perms) != 0 || try == 1 {
+				t.Fatalf("done after %d tries with %d grants left", try, len(perms))
+			}
+			return
+		}
+		if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), `"apps_left"`) || !strings.Contains(rr.Body.String(), fmt.Sprintf("%d are left", len(perms))) {
+			t.Fatalf("try %d: %d %s, want apps_left and %d", try, rr.Code, rr.Body, len(perms))
+		}
+		if len(perms) >= left || try > 8 {
+			t.Fatalf("try %d made no progress: %d left", try, len(perms))
+		}
+		left = len(perms)
+	}
+}
+
+// Without a session nothing can be disconnected, and the answer must not say so.
+func TestLogoutEverywhere_DisconnectNeedsASession(t *testing.T) {
+	f := newTwoSessions(t)
+	if rr := f.call(http.MethodPost, "/api/v1/users/logout?apps=disconnect", "not-a-token"); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("logout: %d, want 401", rr.Code)
 	}
 }

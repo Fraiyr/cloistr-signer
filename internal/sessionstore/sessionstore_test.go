@@ -3,11 +3,13 @@ package sessionstore
 import (
 	"context"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -301,5 +303,49 @@ func TestListUserSessions_Many(t *testing.T) {
 	}
 	if left, err := mr.SMembers(s.userKey("user-1")); err != nil || len(left) != n-4 {
 		t.Errorf("index has %d entries, %v; want %d", len(left), err, n-4)
+	}
+}
+
+func TestVaultToken_ReadInBothForms(t *testing.T) {
+	s, mr := newTestStore(t)
+	ctx := context.Background()
+	in := sampleSession()
+	in.VaultToken = "token"
+	if err := s.CreateUserSession(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	enc, err := crypto.NewEncryptor(strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := enc.SealBound(storage.SecretWebSession, in.ID, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := mr.Get(sessPrefix + in.ID)
+	if err != nil || !strings.Contains(raw, `"vault_token":"token"`) {
+		t.Fatalf("stored %q, %v", raw, err)
+	}
+	if err := mr.Set(sessPrefix+in.ID, strings.Replace(raw, `"vault_token":"token"`, `"vault_token":"`+sealed+`"`, 1)); err != nil {
+		t.Fatal(err)
+	}
+	s.SetEncryptor(enc)
+	one, err := s.GetUserSession(ctx, in.ID)
+	if err != nil || one.VaultToken != "token" {
+		t.Errorf("one: %+v, %v", one, err)
+	}
+	list, err := s.ListUserSessions(ctx, in.UserID)
+	if err != nil || len(list) != 1 || list[0].VaultToken != "token" {
+		t.Errorf("list: %+v, %v", list, err)
+	}
+	last, err := s.GetLatestUserSessionWithVaultToken(ctx, in.UserID)
+	if err != nil || last.VaultToken != "token" {
+		t.Errorf("latest: %+v, %v", last, err)
+	}
+	if err := s.MarkUserSessionVaultDead(ctx, in.ID, "token"); err != nil {
+		t.Fatal(err)
+	}
+	if one, err = s.GetUserSession(ctx, in.ID); err != nil || one.VaultTokenDeadAt == nil {
+		t.Errorf("the note for this token was lost: %+v, %v", one, err)
 	}
 }

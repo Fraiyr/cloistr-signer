@@ -100,3 +100,37 @@ describe('NostrProfile parsing contract', () => {
     expect(result).toBeNull();
   });
 });
+
+describe('whom a signed-in page asks for the profile', () => {
+  const ours = 'wss://relay.cloistr.xyz';
+  const config = globalThis as { __CLOISTR_CONFIG__?: Record<string, string> };
+
+  it('asks nobody before the keys are known', () => {
+    expect(ProfileModule.profileRelays(undefined)).toEqual([]);
+  });
+
+  it('asks our relay only, unless the person set relays on the main key', () => {
+    expect(ProfileModule.profileRelays([])).toEqual([ours]);
+    expect(ProfileModule.profileRelays([{ is_primary: true }])).toEqual([ours]);
+    expect(ProfileModule.profileRelays([{ is_primary: false, relays: ['wss://other.example'] }])).toEqual([ours]);
+    expect(ProfileModule.profileRelays([{ is_primary: true, relays: ['wss://mine.example'] }])).toEqual(['wss://mine.example']);
+  });
+
+  it('asks the relay of its own environment', () => {
+    config.__CLOISTR_CONFIG__ = { relayUrl: 'wss://relay.staging.cloistr.xyz' };
+    try {
+      expect(ProfileModule.profileRelays([])).toEqual(['wss://relay.staging.cloistr.xyz']);
+    } finally {
+      delete config.__CLOISTR_CONFIG__;
+    }
+  });
+
+  it('no page names a relay that is not ours', () => {
+    const files = import.meta.glob('../**/*.{ts,tsx}', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
+    const named = Object.entries(files)
+      .filter(([f]) => !f.includes('.test.'))
+      .flatMap(([f, text]) => [...text.matchAll(/wss:\/\/[a-z0-9.-]+\.[a-z]+/g)].map((m) => `${f} ${m[0]}`));
+    expect(named.length).toBeGreaterThan(0);
+    expect(named.filter((n) => !/wss:\/\/([a-z0-9-]+\.)*cloistr\.xyz$/.test(n))).toEqual([]);
+  });
+});

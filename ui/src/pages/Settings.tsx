@@ -2,11 +2,13 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useSignerAuth } from '../hooks/useSignerAuth';
 import apiClient from '../api/client';
+import { APPS_AFTER_UPDATE, everywhereFailed } from '../lib/connectedApps';
 import type { PasskeyRegistrationFinishRequest, LightningKey } from '../types/api';
 
 export function SettingsPage() {
-  const { user, logout, logoutEverywhere } = useSignerAuth();
-  const [everywhereFailed, setEverywhereFailed] = useState(false);
+  const { user, logout, logoutEverywhere, forgetSignIn } = useSignerAuth();
+  const [failure, setFailure] = useState('');
+  const [disconnectApps, setDisconnectApps] = useState(false);
 
   return (
     <div>
@@ -61,7 +63,8 @@ export function SettingsPage() {
         </div>
 
         {/* Change Password */}
-        <ChangePasswordCard />
+        {/* Whoever changes the password often wants everyone else out, apps too. */}
+        <ChangePasswordCard onChanged={() => setDisconnectApps(true)} />
 
         {/* Passkeys */}
         <PasskeysCard />
@@ -76,8 +79,19 @@ export function SettingsPage() {
           </h2>
           <p style={{ color: 'var(--signer-text-muted)', marginBottom: '16px' }}>
             Log Out ends this session only; your other devices stay signed in. Sign Out
-            Everywhere ends every session, locks your keys and revokes every app's access.
+            Everywhere ends every session and locks your keys, so no app can use them until you sign in
+            again. Apps you connected yourself then work again, unless you disconnect them here.
           </p>
+          <p style={{ color: 'var(--signer-text-muted)', marginBottom: '16px' }}>{APPS_AFTER_UPDATE}</p>
+          <label style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '16px' }}>
+            <input
+              type="checkbox"
+              checked={disconnectApps}
+              onChange={(e) => setDisconnectApps(e.target.checked)}
+              data-testid="disconnect-apps"
+            />
+            Signing out everywhere: also disconnect all apps
+          </label>
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
             <button className="btn btn-danger" onClick={logout}>
               Log Out
@@ -85,17 +99,17 @@ export function SettingsPage() {
             <button
               className="btn btn-danger"
               onClick={() => {
-                setEverywhereFailed(false);
-                logoutEverywhere().catch(() => setEverywhereFailed(true));
+                setFailure('');
+                logoutEverywhere(disconnectApps).catch((err) => setFailure(everywhereFailed(err, disconnectApps)));
               }}
               data-testid="logout-everywhere"
             >
               Sign Out Everywhere
             </button>
           </div>
-          {everywhereFailed && (
+          {failure && (
             <div className="auth-error" role="alert" style={{ marginTop: '12px' }}>
-              Signing out everywhere did not work, so you may still be signed in elsewhere. Please try again.
+              {failure}
             </div>
           )}
         </div>
@@ -104,7 +118,7 @@ export function SettingsPage() {
         <ExportKeyCard username={user?.username ?? ''} mfaEnabled={!!user?.mfa_enabled} />
 
         {/* Delete account */}
-        <DeleteAccountCard username={user?.username ?? ''} mfaEnabled={!!user?.mfa_enabled} onDeleted={logout} />
+        <DeleteAccountCard username={user?.username ?? ''} mfaEnabled={!!user?.mfa_enabled} onDeleted={forgetSignIn} />
       </div>
     </div>
   );
@@ -329,7 +343,7 @@ function DeleteAccountCard({ username, mfaEnabled, onDeleted }: { username: stri
   );
 }
 
-function ChangePasswordCard() {
+function ChangePasswordCard({ onChanged }: { onChanged: () => void }) {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -340,6 +354,7 @@ function ChangePasswordCard() {
     mutationFn: () => apiClient.changePassword(currentPassword, newPassword),
     onSuccess: () => {
       setSuccess(true);
+      onChanged();
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');

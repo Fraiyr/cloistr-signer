@@ -182,6 +182,10 @@ export interface AppGrant {
   created_at?: string;
   last_used_at?: string;
   expires_at?: string;
+  /** Host of the Cloistr page that connected itself; the browser vouches for it. */
+  approved_from?: string;
+  /** Ends when the sign-in that made it ends. */
+  with_sign_in?: boolean;
 }
 
 /** A grant together with the key it is on. */

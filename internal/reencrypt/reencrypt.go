@@ -8,6 +8,12 @@
 //	signer_settings.value             "enc:" strings (the signer identity key)
 //	signer_frost_shares.encrypted_share  raw nonce||ciphertext bytes, no prefix
 //	                                  (legacy dealer/distributed FROST shares)
+//	the columns in boundColumns       "enc2:" strings, sealed for their column and
+//	                                  row (two-factor secrets, connection strings,
+//	                                  Vault tokens of sessions)
+//
+// The sessions in the cache (CACHE_URL) hold sealed Vault tokens as well: see
+// RunCache and OpenCache.
 //
 // What it leaves alone, by design:
 //
@@ -36,6 +42,8 @@ import (
 	"strings"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/sessionstore"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
 // Class is what a stored value turned out to be.
@@ -110,7 +118,7 @@ func (r *Report) String() string {
 		b.WriteString("FAILED: nothing opened under the old key and FROST shares open under neither key (wrong old key?); nothing was written\n")
 	}
 	if r.Blocked() {
-		b.WriteString("BLOCKED: some enc: values open under neither key (wrong old key or damaged rows); nothing was written\n")
+		b.WriteString("BLOCKED: some encrypted values open under neither key (wrong old key or damaged rows); nothing was written\n")
 	}
 	return b.String()
 }
@@ -183,6 +191,11 @@ func (r *Reencryptor) pass(ctx context.Context, dryRun bool) (*Report, error) {
 		},
 		r.frostShares,
 	}
+	for _, b := range boundColumns {
+		steps = append(steps, func(ctx context.Context, d bool) (*Column, error) {
+			return r.column(ctx, d, b.table, "id", b.column, boundText(r.old, r.new, b.name))
+		})
+	}
 	for _, step := range steps {
 		col, err := step(ctx, dryRun)
 		if err != nil {
@@ -217,8 +230,137 @@ func (r *Reencryptor) classifyText(v sql.NullString) (Class, string) {
 	return OldKey, pt
 }
 
+// form is how the values of a column are told apart, made and opened.
+type form struct {
+	classify func(id string, v sql.NullString) (Class, string)
+	seal     func(id, plaintext string) (string, error)
+	open     func(id, stored string) (string, error) // of what seal made
+}
+
+// boundColumns hold values sealed for their column and row (storage.OpenSecret).
+var boundColumns = []struct{ table, column, name string }{
+	{"signer_web_accounts", "mfa_secret", storage.SecretMFA},
+	{"signer_keys", "bunker_uri", storage.SecretBunkerURI},
+	{"signer_frost_shares", "holder_bunker_uri", storage.SecretShareHolder},
+	{"signer_sessions", "vault_token", storage.SecretAppSession},
+	{"signer_web_sessions", "vault_token", storage.SecretWebSession},
+}
+
+// boundText moves sealed values from one key to the other; values that are not
+// sealed stay as they are.
+func boundText(from, to *crypto.Encryptor, name string) form {
+	return form{
+		classify: func(id string, v sql.NullString) (Class, string) {
+			switch {
+			case v.String == "":
+				return Empty, ""
+			case !crypto.IsBound(v.String):
+				return Other, ""
+			}
+			if _, err := to.OpenBound(name, id, v.String); err == nil {
+				return AlreadyNew, ""
+			}
+			pt, err := from.OpenBound(name, id, v.String)
+			if err != nil {
+				return Undecryptable, ""
+			}
+			return OldKey, pt
+		},
+		seal: func(id, pt string) (string, error) { return to.SealBound(name, id, pt) },
+		open: func(id, ct string) (string, error) { return to.OpenBound(name, id, ct) },
+	}
+}
+
+// openedText writes sealed values readable again.
+func openedText(key *crypto.Encryptor, name string) form {
+	return form{
+		classify: func(id string, v sql.NullString) (Class, string) {
+			switch {
+			case v.String == "":
+				return Empty, ""
+			case !crypto.IsBound(v.String):
+				return Other, ""
+			}
+			pt, err := key.OpenBound(name, id, v.String)
+			if err != nil {
+				return Undecryptable, ""
+			}
+			return OldKey, pt
+		},
+		seal: func(_, pt string) (string, error) { return pt, nil },
+		open: func(_, stored string) (string, error) { return stored, nil },
+	}
+}
+
+// checkedFirst runs pass without writing, and then, unless dryRun, for good if
+// every sealed value opened.
+func checkedFirst(dryRun bool, pass func(dryRun bool) (*Report, error)) (*Report, error) {
+	rep, err := pass(true)
+	switch {
+	case err != nil || dryRun:
+		return rep, err
+	case rep.Blocked():
+		return rep, ErrBlocked
+	}
+	return pass(false)
+}
+
+// OpenSecrets is the way back to a signer that cannot read sealed secrets: it
+// writes every value of boundColumns readable again. key is the key the data is
+// under now. Nothing is written if any sealed value does not open.
+func OpenSecrets(ctx context.Context, db *sql.DB, key *crypto.Encryptor, dryRun bool) (*Report, error) {
+	r := &Reencryptor{db: db}
+	return checkedFirst(dryRun, func(dryRun bool) (*Report, error) {
+		rep := &Report{DryRun: dryRun}
+		for _, b := range boundColumns {
+			col, err := r.column(ctx, dryRun, b.table, "id", b.column, openedText(key, b.name))
+			if err != nil {
+				return rep, err
+			}
+			rep.Columns = append(rep.Columns, col)
+		}
+		return rep, nil
+	})
+}
+
+// RunCache does for the sessions in the cache what Run does for the database.
+func RunCache(ctx context.Context, url string, oldKey, newKey *crypto.Encryptor, dryRun bool) (*Report, error) {
+	return cache(ctx, url, boundText(oldKey, newKey, storage.SecretWebSession), dryRun)
+}
+
+// OpenCache does for the sessions in the cache what OpenSecrets does for the
+// database.
+func OpenCache(ctx context.Context, url string, key *crypto.Encryptor, dryRun bool) (*Report, error) {
+	return cache(ctx, url, openedText(key, storage.SecretWebSession), dryRun)
+}
+
+func cache(ctx context.Context, url string, f form, dryRun bool) (*Report, error) {
+	return checkedFirst(dryRun, func(dryRun bool) (*Report, error) {
+		col := &Column{Name: "sessions in the cache", Counts: map[Class]int{}}
+		n, err := sessionstore.RewriteVaultTokens(ctx, url, dryRun, func(id, stored string) (string, error) {
+			cl, pt := f.classify(id, sql.NullString{String: stored, Valid: true})
+			col.Counts[cl]++
+			if cl != OldKey {
+				return stored, nil
+			}
+			return f.seal(id, pt)
+		})
+		col.Rewritten = n
+		return &Report{DryRun: dryRun, Columns: []*Column{col}}, err
+	})
+}
+
 // textColumn handles one TEXT column of "enc:" strings, one transaction.
 func (r *Reencryptor) textColumn(ctx context.Context, dryRun bool, table, idCol, col string) (*Column, error) {
+	return r.column(ctx, dryRun, table, idCol, col, form{
+		classify: func(_ string, v sql.NullString) (Class, string) { return r.classifyText(v) },
+		seal:     func(_, pt string) (string, error) { return r.new.Encrypt(pt) },
+		open:     func(_, ct string) (string, error) { return r.new.Decrypt(ct) },
+	})
+}
+
+// column moves one TEXT column to its new form, one transaction.
+func (r *Reencryptor) column(ctx context.Context, dryRun bool, table, idCol, col string, f form) (*Column, error) {
 	out := &Column{Name: table + "." + col, Counts: map[Class]int{}}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -244,7 +386,7 @@ func (r *Reencryptor) textColumn(ctx context.Context, dryRun bool, table, idCol,
 			rows.Close()
 			return nil, fmt.Errorf("scan %s: %w", out.Name, err)
 		}
-		cl, pt := r.classifyText(v)
+		cl, pt := f.classify(id, v)
 		out.Counts[cl]++
 		if cl == OldKey {
 			work = append(work, todo{id, v.String, pt})
@@ -262,11 +404,11 @@ func (r *Reencryptor) textColumn(ctx context.Context, dryRun bool, table, idCol,
 
 	upd := fmt.Sprintf(`UPDATE %s SET %s = $1 WHERE %s = $2 AND %s = $3`, table, col, idCol, col)
 	for _, w := range work {
-		ct, err := r.new.Encrypt(w.pt)
+		ct, err := f.seal(w.id, w.pt)
 		if err != nil {
 			return nil, fmt.Errorf("encrypt %s row: %w", out.Name, err)
 		}
-		if back, err := r.new.Decrypt(ct); err != nil || back != w.pt {
+		if back, err := f.open(w.id, ct); err != nil || back != w.pt {
 			return nil, fmt.Errorf("%s: new ciphertext failed its decrypt-back check; nothing committed", out.Name)
 		}
 		res, err := tx.ExecContext(ctx, upd, ct, w.id, w.oldCT)

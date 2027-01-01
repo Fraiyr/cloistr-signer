@@ -21,6 +21,8 @@ import (
 // PostgresStorage implements Storage interface using PostgreSQL
 type PostgresStorage struct {
 	db *sql.DB
+
+	secrets *crypto.Encryptor // opens sealed secrets; see SetEncryptor
 }
 
 // NewPostgresStorage creates a new PostgreSQL storage backend
@@ -337,6 +339,9 @@ func (ps *PostgresStorage) migrate() error {
 	ALTER TABLE signer_web_sessions ADD COLUMN IF NOT EXISTS vault_token_lease_end TIMESTAMPTZ;
 	-- When the user last signed out everywhere; every replica reads it.
 	ALTER TABLE signer_web_accounts ADD COLUMN IF NOT EXISTS signed_out_at TIMESTAMPTZ;
+	-- The web sign-in a grant belongs to, and the page it was approved on.
+	ALTER TABLE signer_permissions ADD COLUMN IF NOT EXISTS session_id TEXT NOT NULL DEFAULT '';
+	ALTER TABLE signer_permissions ADD COLUMN IF NOT EXISTS approved_from TEXT NOT NULL DEFAULT '';
 
 	-- P4d: vault_token on NIP-46 sessions (populated at web-UI connect
 	-- time), required for FROST-key cosign dispatch. NULL for
@@ -609,7 +614,7 @@ func (ps *PostgresStorage) GetKey(ctx context.Context, id string) (*Key, error) 
 		key.EncryptionMethod = encryptionMethod.String
 	}
 	if bunkerURI.Valid {
-		key.BunkerURI = bunkerURI.String
+		key.BunkerURI = OpenSecret(ps.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 	}
 	if upstreamPubkey.Valid {
 		key.UpstreamPubkey = upstreamPubkey.String
@@ -641,7 +646,7 @@ func (ps *PostgresStorage) GetKeyByPubkey(ctx context.Context, pubkey string) (*
 		key.EncryptionMethod = encryptionMethod.String
 	}
 	if bunkerURI.Valid {
-		key.BunkerURI = bunkerURI.String
+		key.BunkerURI = OpenSecret(ps.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 	}
 	if upstreamPubkey.Valid {
 		key.UpstreamPubkey = upstreamPubkey.String
@@ -673,7 +678,7 @@ func (ps *PostgresStorage) GetKeyByName(ctx context.Context, name string) (*Key,
 		key.EncryptionMethod = encryptionMethod.String
 	}
 	if bunkerURI.Valid {
-		key.BunkerURI = bunkerURI.String
+		key.BunkerURI = OpenSecret(ps.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 	}
 	if upstreamPubkey.Valid {
 		key.UpstreamPubkey = upstreamPubkey.String
@@ -705,7 +710,7 @@ func (ps *PostgresStorage) ListKeys(ctx context.Context, ownerID string) ([]*Key
 			key.EncryptedNsec = encryptedNsec.String
 		}
 		if bunkerURI.Valid {
-			key.BunkerURI = bunkerURI.String
+			key.BunkerURI = OpenSecret(ps.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 		}
 		if upstreamPubkey.Valid {
 			key.UpstreamPubkey = upstreamPubkey.String
@@ -744,7 +749,7 @@ func (ps *PostgresStorage) ListAllKeys(ctx context.Context) ([]*Key, error) {
 			key.EncryptedNsec = encryptedNsec.String
 		}
 		if bunkerURI.Valid {
-			key.BunkerURI = bunkerURI.String
+			key.BunkerURI = OpenSecret(ps.secrets, SecretBunkerURI, key.ID, bunkerURI.String)
 		}
 		if upstreamPubkey.Valid {
 			key.UpstreamPubkey = upstreamPubkey.String
@@ -963,12 +968,14 @@ func (ps *PostgresStorage) setPermission(ctx context.Context, perm *Permission, 
 	// Upsert the new (or returning) client's grant. A revoked row for
 	// this same client is cleared back to active.
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO signer_permissions (key_id, user_pubkey, slot, methods, allowed_kinds, expires_at, policy_id, require_approval, app_name, app_url, app_image, custom_name, created_at, last_used_at, revoked_at, revoked_by, single_grant, sliding_expiry)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, NULL, $15, $16)
+		INSERT INTO signer_permissions (key_id, user_pubkey, slot, methods, allowed_kinds, expires_at, policy_id, require_approval, app_name, app_url, app_image, custom_name, created_at, last_used_at, revoked_at, revoked_by, single_grant, sliding_expiry, session_id, approved_from)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, NULL, $15, $16, $17, $18)
 		ON CONFLICT (key_id, user_pubkey) DO UPDATE SET
 			slot = EXCLUDED.slot,
 			single_grant = EXCLUDED.single_grant,
 			sliding_expiry = EXCLUDED.sliding_expiry,
+			session_id = EXCLUDED.session_id,
+			approved_from = EXCLUDED.approved_from,
 			methods = EXCLUDED.methods,
 			allowed_kinds = EXCLUDED.allowed_kinds,
 			expires_at = EXCLUDED.expires_at,
@@ -982,7 +989,7 @@ func (ps *PostgresStorage) setPermission(ctx context.Context, perm *Permission, 
 			revoked_by = NULL`,
 		perm.KeyID, perm.UserPubkey, perm.Slot, pq.Array(perm.Methods), intArrayToInt64(perm.AllowedKinds), perm.ExpiresAt, perm.PolicyID, perm.RequireApproval,
 		nullString(perm.AppName), nullString(perm.AppURL), nullString(perm.AppImage), nullString(perm.CustomName), perm.CreatedAt, perm.LastUsedAt,
-		single, perm.SlidingExpiry)
+		single, perm.SlidingExpiry, perm.SessionID, perm.ApprovedFrom)
 	if err != nil {
 		if !displaceLive && isDuplicateError(err) {
 			return ErrSlotOccupied
@@ -1001,10 +1008,10 @@ func (ps *PostgresStorage) GetPermission(ctx context.Context, keyID, userPubkey 
 	var requireApproval sql.NullBool
 	err := ps.db.QueryRowContext(ctx, `
 		SELECT key_id, user_pubkey, slot, methods, allowed_kinds, expires_at, policy_id, require_approval,
-		       app_name, app_url, app_image, custom_name, created_at, last_used_at, sliding_expiry
+		       app_name, app_url, app_image, custom_name, created_at, last_used_at, sliding_expiry, session_id, approved_from
 		FROM signer_permissions WHERE key_id = $1 AND user_pubkey = $2 AND revoked_at IS NULL`, keyID, userPubkey).
 		Scan(&perm.KeyID, &perm.UserPubkey, &perm.Slot, pq.Array(&perm.Methods), &allowedKinds, &expiresAt, &policyID, &requireApproval,
-			&appName, &appURL, &appImage, &customName, &perm.CreatedAt, &lastUsedAt, &perm.SlidingExpiry)
+			&appName, &appURL, &appImage, &customName, &perm.CreatedAt, &lastUsedAt, &perm.SlidingExpiry, &perm.SessionID, &perm.ApprovedFrom)
 	if err == sql.ErrNoRows {
 		return nil, ErrNotAuthorized
 	}
@@ -1046,7 +1053,7 @@ func (ps *PostgresStorage) GetPermission(ctx context.Context, keyID, userPubkey 
 func (ps *PostgresStorage) ListPermissions(ctx context.Context, keyID string) ([]*Permission, error) {
 	rows, err := ps.db.QueryContext(ctx, `
 		SELECT key_id, user_pubkey, slot, methods, allowed_kinds, expires_at, policy_id, require_approval,
-		       app_name, app_url, app_image, custom_name, created_at, last_used_at, sliding_expiry
+		       app_name, app_url, app_image, custom_name, created_at, last_used_at, sliding_expiry, session_id, approved_from
 		FROM signer_permissions WHERE key_id = $1 AND revoked_at IS NULL`, keyID)
 	if err != nil {
 		return nil, err
@@ -1061,7 +1068,7 @@ func (ps *PostgresStorage) ListPermissions(ctx context.Context, keyID string) ([
 		var allowedKinds pq.Int64Array
 		var requireApproval sql.NullBool
 		if err := rows.Scan(&perm.KeyID, &perm.UserPubkey, &perm.Slot, pq.Array(&perm.Methods), &allowedKinds, &expiresAt, &policyID, &requireApproval,
-			&appName, &appURL, &appImage, &customName, &perm.CreatedAt, &lastUsedAt, &perm.SlidingExpiry); err != nil {
+			&appName, &appURL, &appImage, &customName, &perm.CreatedAt, &lastUsedAt, &perm.SlidingExpiry, &perm.SessionID, &perm.ApprovedFrom); err != nil {
 			return nil, err
 		}
 		perm.AllowedKinds = int64ArrayToInt(allowedKinds)
@@ -1174,7 +1181,7 @@ func (ps *PostgresStorage) GetSession(ctx context.Context, id string) (*Session,
 		return nil, err
 	}
 	if vaultToken.Valid {
-		session.VaultToken = vaultToken.String
+		session.VaultToken = OpenSecret(ps.secrets, SecretAppSession, session.ID, vaultToken.String)
 	}
 	return session, nil
 }
@@ -1193,7 +1200,7 @@ func (ps *PostgresStorage) GetSessionByClient(ctx context.Context, keyID, client
 		return nil, err
 	}
 	if vaultToken.Valid {
-		session.VaultToken = vaultToken.String
+		session.VaultToken = OpenSecret(ps.secrets, SecretAppSession, session.ID, vaultToken.String)
 	}
 	return session, nil
 }
@@ -1656,7 +1663,7 @@ func (ps *PostgresStorage) scanUser(row *sql.Row) (*User, error) {
 		user.Pubkey = pubkey.String
 	}
 	if mfaSecret.Valid {
-		user.MFASecret = mfaSecret.String
+		user.MFASecret = OpenSecret(ps.secrets, SecretMFA, user.ID, mfaSecret.String)
 	}
 	if lastLoginIP.Valid {
 		user.LastLoginIP = lastLoginIP.String
@@ -1697,7 +1704,7 @@ func (ps *PostgresStorage) ListUsers(ctx context.Context) ([]*User, error) {
 			user.Pubkey = pubkey.String
 		}
 		if mfaSecret.Valid {
-			user.MFASecret = mfaSecret.String
+			user.MFASecret = OpenSecret(ps.secrets, SecretMFA, user.ID, mfaSecret.String)
 		}
 		if lastLoginIP.Valid {
 			user.LastLoginIP = lastLoginIP.String
@@ -1779,7 +1786,7 @@ func (ps *PostgresStorage) updateUserRow(ctx context.Context, query string, args
 }
 
 func (ps *PostgresStorage) DeleteUser(ctx context.Context, id string) error {
-	found, err := deleteUserTx(ctx, ps.db, id, "$1", true)
+	found, err := deleteUserTx(ctx, ps.db, id, "$1", "signer_sessions", true)
 	if err == nil && !found {
 		return ErrUserNotFound
 	}
@@ -1787,7 +1794,7 @@ func (ps *PostgresStorage) DeleteUser(ctx context.Context, id string) error {
 }
 
 func (ps *PostgresStorage) CheckDeleteUser(ctx context.Context, id string) error {
-	_, err := deleteUserTx(ctx, ps.db, id, "$1", false)
+	_, err := deleteUserTx(ctx, ps.db, id, "$1", "signer_sessions", false)
 	return err
 }
 
@@ -1907,7 +1914,7 @@ func (ps *PostgresStorage) GetUserSession(ctx context.Context, id string) (*User
 		session.Token = tokenHash.String
 	}
 	if vaultToken.Valid {
-		session.VaultToken = vaultToken.String
+		session.VaultToken = OpenSecret(ps.secrets, SecretWebSession, session.ID, vaultToken.String)
 	}
 	if userAgent.Valid {
 		session.UserAgent = userAgent.String
@@ -1949,7 +1956,7 @@ func (ps *PostgresStorage) ListUserSessions(ctx context.Context, userID string) 
 			session.Token = tokenHash.String
 		}
 		if vaultToken.Valid {
-			session.VaultToken = vaultToken.String
+			session.VaultToken = OpenSecret(ps.secrets, SecretWebSession, session.ID, vaultToken.String)
 		}
 		if userAgent.Valid {
 			session.UserAgent = userAgent.String
@@ -1991,7 +1998,7 @@ func (ps *PostgresStorage) GetLatestUserSessionWithVaultToken(ctx context.Contex
 		session.Token = tokenHash.String
 	}
 	if vaultToken.Valid {
-		session.VaultToken = vaultToken.String
+		session.VaultToken = OpenSecret(ps.secrets, SecretWebSession, session.ID, vaultToken.String)
 	}
 	if userAgent.Valid {
 		session.UserAgent = userAgent.String
@@ -2039,13 +2046,13 @@ func (ps *PostgresStorage) UpdateUserSessionVaultToken(ctx context.Context, id, 
 
 func (ps *PostgresStorage) SetUserSessionVaultLeaseEnd(ctx context.Context, id, vaultToken string, end time.Time) error {
 	_, err := ps.db.ExecContext(ctx, `
-		UPDATE signer_web_sessions SET vault_token_lease_end = $1 WHERE id = $2 AND vault_token = $3`, end, id, vaultToken)
+		UPDATE signer_web_sessions SET vault_token_lease_end = $1 WHERE id = $2 AND vault_token = $3`, end, id, ps.storedVaultToken(ctx, id, vaultToken))
 	return err
 }
 
 func (ps *PostgresStorage) MarkUserSessionVaultDead(ctx context.Context, id, vaultToken string) error {
 	_, err := ps.db.ExecContext(ctx, `
-		UPDATE signer_web_sessions SET vault_token_dead_at = NOW() WHERE id = $1 AND vault_token = $2`, id, vaultToken)
+		UPDATE signer_web_sessions SET vault_token_dead_at = NOW() WHERE id = $1 AND vault_token = $2`, id, ps.storedVaultToken(ctx, id, vaultToken))
 	return err
 }
 
@@ -2640,7 +2647,7 @@ func (ps *PostgresStorage) GetFrostShare(ctx context.Context, id string) (*Frost
 		share.HolderPubkey = holderPubkey.String
 	}
 	if holderBunkerURI.Valid {
-		share.HolderBunkerURI = holderBunkerURI.String
+		share.HolderBunkerURI = OpenSecret(ps.secrets, SecretShareHolder, share.ID, holderBunkerURI.String)
 	}
 	return share, nil
 }
@@ -2663,7 +2670,7 @@ func (ps *PostgresStorage) GetFrostShareByKeyAndIndex(ctx context.Context, keyID
 		share.HolderPubkey = holderPubkey.String
 	}
 	if holderBunkerURI.Valid {
-		share.HolderBunkerURI = holderBunkerURI.String
+		share.HolderBunkerURI = OpenSecret(ps.secrets, SecretShareHolder, share.ID, holderBunkerURI.String)
 	}
 	return share, nil
 }
@@ -2689,7 +2696,7 @@ func (ps *PostgresStorage) ListFrostShares(ctx context.Context, keyID string) ([
 			share.HolderPubkey = holderPubkey.String
 		}
 		if holderBunkerURI.Valid {
-			share.HolderBunkerURI = holderBunkerURI.String
+			share.HolderBunkerURI = OpenSecret(ps.secrets, SecretShareHolder, share.ID, holderBunkerURI.String)
 		}
 		shares = append(shares, share)
 	}
@@ -2717,7 +2724,7 @@ func (ps *PostgresStorage) ListLocalFrostShares(ctx context.Context, keyID strin
 			share.HolderPubkey = holderPubkey.String
 		}
 		if holderBunkerURI.Valid {
-			share.HolderBunkerURI = holderBunkerURI.String
+			share.HolderBunkerURI = OpenSecret(ps.secrets, SecretShareHolder, share.ID, holderBunkerURI.String)
 		}
 		shares = append(shares, share)
 	}

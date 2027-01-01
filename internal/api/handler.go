@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nip05"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/relayaddr"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
@@ -1285,6 +1287,10 @@ type PermissionResponse struct {
 	CreatedAt  *time.Time `json:"created_at,omitempty"`
 	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
 	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	// ApprovedFrom is the Cloistr page that connected itself, e.g.
+	// "tasks.cloistr.xyz"; WithSignIn says that it ends with that sign-in.
+	ApprovedFrom string `json:"approved_from,omitempty"`
+	WithSignIn   bool   `json:"with_sign_in,omitempty"`
 }
 
 func (h *Handler) handleListPermissions(w http.ResponseWriter, r *http.Request, keyID string) {
@@ -1317,6 +1323,16 @@ func (h *Handler) handleListPermissions(w http.ResponseWriter, r *http.Request, 
 		h.errorResponse(w, http.StatusInternalServerError, "failed to list permissions")
 		return
 	}
+	// Without those whose sign-in is over: they give no access any more.
+	if sessions, err := h.storage.ListUserSessions(r.Context(), claims.UserID); err != nil {
+		slog.Warn("list permissions: cannot tell ended sign-ins; listing all", "user_id", claims.UserID, "error", err)
+	} else {
+		live := map[string]bool{"": true}
+		for _, s := range sessions {
+			live[s.ID] = true
+		}
+		perms = slices.DeleteFunc(perms, func(p *storage.Permission) bool { return !live[p.SessionID] })
+	}
 
 	response := make([]PermissionResponse, len(perms))
 	for i, perm := range perms {
@@ -1333,6 +1349,8 @@ func (h *Handler) handleListPermissions(w http.ResponseWriter, r *http.Request, 
 			CreatedAt:    &perm.CreatedAt,
 			LastUsedAt:   perm.LastUsedAt,
 			ExpiresAt:    perm.ExpiresAt,
+			ApprovedFrom: perm.ApprovedFrom,
+			WithSignIn:   perm.SessionID != "",
 		}
 	}
 
@@ -2122,6 +2140,15 @@ type UserResponse struct {
 	IsAdmin   bool       `json:"is_admin"`
 	CreatedAt time.Time  `json:"created_at"`
 	LastLogin *time.Time `json:"last_login,omitempty"`
+	// Renewed is set by GET /users/me when it has extended the sign-in and the
+	// caller sent its token in a header, without a cookie to renew.
+	Renewed *RenewedToken `json:"renewed,omitempty"`
+}
+
+// RenewedToken replaces the token of the request; the old one ends earlier.
+type RenewedToken struct {
+	Token     string    `json:"token"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 type MFASetupResponse struct {
@@ -2589,7 +2616,11 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 // EVERYWHERE: every session and its Vault token, every seal, the loaded keys
 // and every app consent. To end only the caller's own login, use
 // POST /api/v1/users/session/logout (handleSessionLogout).
+//
+// An app connected with a link works again after the next sign-in, which loads
+// the key. ?apps=disconnect removes every app's grant and unused connect link too.
 func (h *Handler) handleUserLogout(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	if r.Method != http.MethodPost {
 		h.errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -2599,9 +2630,14 @@ func (h *Handler) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 	// caller has no signer session (e.g. logged in via nostrconnect, not password).
 	// Returning 401 here would leave the .cloistr.xyz cookie set and make "sign out"
 	// appear not to work. Server-side cleanup runs only when a session exists.
+	disconnectApps := r.URL.Query().Get("apps") == "disconnect"
 	claims, err := h.validateAuthHeader(r)
+	if err != nil && disconnectApps {
+		h.errorResponse(w, http.StatusUnauthorized, "your apps were not disconnected: please sign in and try again")
+		return
+	}
 	if err != nil {
-		h.clearBrowserCookies(w, r, claims)
+		h.clearBrowserCookies(w, r, claims, started)
 		h.jsonResponse(w, http.StatusOK, map[string]string{"message": "logged out"})
 		return
 	}
@@ -2609,18 +2645,74 @@ func (h *Handler) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := signOutContext(r)
 	defer cancel()
 
+	// The apps go first: if that fails the person is still signed in and can try
+	// again. And once more at the end, for one that a session still alive then
+	// connected in between.
+	if disconnectApps {
+		appsCtx, cancelApps := context.WithTimeout(ctx, disconnectAppsFor)
+		err := h.disconnectAllApps(appsCtx, claims.UserID)
+		cancelApps()
+		if errors.Is(err, context.DeadlineExceeded) {
+			if left, countErr := h.countApps(ctx, claims.UserID); countErr == nil && left > 0 {
+				slog.Info("sign out everywhere: more apps than fit in one request, nobody signed out", "user_id", claims.UserID, "apps_left", left)
+				h.errorResponseCode(w, http.StatusConflict, "apps_left", fmt.Sprintf(
+					"You have many connected apps, and %d are left. You are still signed in: press Sign Out Everywhere again to go on.", left))
+				return
+			}
+		}
+		if err != nil {
+			slog.Error("sign out everywhere: apps not disconnected, nobody signed out", "user_id", claims.UserID, "error", err)
+			h.errorResponse(w, http.StatusInternalServerError, "not every app could be disconnected, so you are still signed in; please try again")
+			return
+		}
+	}
+
 	ended, err := h.signOutEverywhere(ctx, claims.UserID, "signed out")
+	if disconnectApps {
+		err = errors.Join(err, h.disconnectAllApps(ctx, claims.UserID))
+	}
 	// While the sessions live, so does the cookie: without it a second try would
 	// find nobody signed in and answer that all is well.
 	if ended {
-		h.clearBrowserCookies(w, r, claims)
+		h.clearBrowserCookies(w, r, claims, started)
 	}
 	if err != nil {
 		h.errorResponse(w, http.StatusInternalServerError, "could not sign out everywhere, please try again")
 		return
 	}
 
+	slog.Info("signed out everywhere", "user_id", claims.UserID, "apps_disconnected", disconnectApps)
 	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "logged out successfully"})
+}
+
+// disconnectAppsFor bounds the removal of the apps in one sign-out everywhere, so
+// that there is time left for the sign-out itself. A variable for the tests.
+var disconnectAppsFor = 6 * time.Second
+
+// countApps counts the grants on userID's keys.
+func (h *Handler) countApps(ctx context.Context, userID string) (int, error) {
+	keys, err := h.storage.ListKeys(ctx, userID)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, k := range keys {
+		perms, err := h.storage.ListPermissions(ctx, k.Pubkey)
+		if err != nil {
+			return 0, err
+		}
+		n += len(perms)
+	}
+	return n, nil
+}
+
+// disconnectAllApps removes every app's access to all of userID's keys.
+func (h *Handler) disconnectAllApps(ctx context.Context, userID string) error {
+	keys, err := h.storage.ListKeys(ctx, userID)
+	if err != nil {
+		return err
+	}
+	return h.deleteAppAccess(ctx, userID, keys)
 }
 
 // signOutEverywhere ends everything that keeps anyone signed in to userID or
@@ -2656,6 +2748,7 @@ func (h *Handler) signOutEverywhere(ctx context.Context, userID, why string) (en
 // are unloaded and locked as signing out everywhere does. Idempotent: no token, a dead token or a session-less token (config
 // admin) still answers 200 and clears the cookies.
 func (h *Handler) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	if r.Method != http.MethodPost {
 		h.errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -2694,7 +2787,7 @@ func (h *Handler) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 
 	// The cookie goes with the session, not before (see handleUserLogout).
 	done := func() {
-		h.clearBrowserCookies(w, r, claims)
+		h.clearBrowserCookies(w, r, claims, started)
 		answer := map[string]string{"message": "signed out of this session"}
 		if account != "" {
 			answer["account"] = account
@@ -2890,8 +2983,12 @@ func (h *Handler) handleUserMe(w http.ResponseWriter, r *http.Request) {
 	}
 	// Every Cloistr app calls this with the shared cookie, so it is where an
 	// "until I sign out" session is renewed (and its cookie re-issued).
+	var renewed *RenewedToken
 	if tok, exp, err := h.slideSession(r.Context(), claims, false); err == nil {
 		h.renewAuthCookie(w, r, claims, tok, exp)
+		if _, err := r.Cookie("auth_token"); err != nil {
+			renewed = &RenewedToken{Token: tok, ExpiresAt: exp}
+		}
 	}
 
 	user, err := h.storage.GetUser(r.Context(), claims.UserID)
@@ -2916,6 +3013,7 @@ func (h *Handler) handleUserMe(w http.ResponseWriter, r *http.Request) {
 		IsAdmin:    h.isAdminUser(user),
 		CreatedAt:  user.CreatedAt,
 		LastLogin:  user.LastLoginAt,
+		Renewed:    renewed,
 	})
 }
 
@@ -3363,6 +3461,7 @@ type SessionResponse struct {
 }
 
 func (h *Handler) handleUserSessions(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	claims, err := h.validateAuthHeader(r)
 	if err != nil {
 		h.errorResponse(w, http.StatusUnauthorized, "invalid or missing token")
@@ -3400,7 +3499,7 @@ func (h *Handler) handleUserSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		h.revokeUserSeals(ctx, claims.UserID, "all sessions revoked")
 		keysErr := h.unloadUserKeysEverywhere(ctx, claims.UserID)
-		h.clearBrowserCookies(w, r, claims)
+		h.clearBrowserCookies(w, r, claims, started)
 		if keysErr != nil {
 			h.errorResponse(w, http.StatusInternalServerError, "all sessions are ended, but your keys may not be locked everywhere yet; sign in and sign out everywhere again")
 			return
@@ -3481,7 +3580,7 @@ func (h *Handler) ensureSessionLive(ctx context.Context, claims *auth.JWTClaims)
 		return nil
 	}
 	if errors.Is(err, storage.ErrSessionNotFound) {
-		slog.Debug("rejecting token for revoked session",
+		slog.Info("refused: this sign-in has ended",
 			"session_id", shorten.To(claims.SessionID, 8), "user_id", claims.UserID)
 		return auth.ErrInvalidToken
 	}
@@ -4639,11 +4738,15 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 	// Approving a nostrconnect:// URI grants an app signing authority over a
 	// key, so the caller must be authenticated (Bearer token or auth_token
 	// cookie) and — verified after the key is loaded — must own that key.
+	ctx, timer := logintime.StartConnect(r.Context())
+	defer timer.Finish()
+	r = r.WithContext(ctx)
 	claims, err := h.validateAuthHeader(r)
 	if err != nil {
 		h.errorResponse(w, http.StatusUnauthorized, "invalid or missing token")
 		return
 	}
+	logintime.Step(ctx, "auth")
 
 	var req NostrConnectRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -4747,51 +4850,21 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 
 	// Load the signing key on-demand if it isn't already in the runtime map, so
 	// SendNostrConnectResponse can sign + publish the ack (else the client times out).
+	logintime.Step(ctx, "key_read")
 	h.ensureNostrConnectKeyLoaded(r.Context(), claims.SessionID, claims.UserID, key)
 
-	// Never approve a session this replica cannot serve: without the key the
-	// ack is never sent and the app waits forever while we answered success.
-	// Same gate as /nostrconnect/session: wait for an unlock in flight, hand
-	// the request to the replica holding the key, else say key_locked.
-	if !h.signer.IsKeyLoaded(key.Pubkey) {
-		h.keyLoads.wait(r.Context(), claims.UserID, keyUnlockWait)
-	}
-	if !h.signer.IsKeyLoaded(key.Pubkey) && h.forward != nil && !isForwarded(r.Context()) {
-		// The user approved explicitly in this form, so the holder records
-		// consent rather than asking again.
-		fwdBody, _ := json.Marshal(map[string]any{"uri": req.URI, "key_id": req.KeyID, "consent": true})
-		fr := forwardedRequest{Authorization: r.Header.Get("Authorization"), Body: fwdBody}
-		if c, cerr := r.Cookie("auth_token"); cerr == nil {
-			fr.AuthCookie = c.Value
-		}
-		status, body, ferr := h.forward.forwardSession(r.Context(), key.Pubkey, fr)
-		if ferr == nil {
-			slog.Info("nostrconnect (connect form) forwarded to the replica holding the key",
-				"client", shorten.ID(clientPubkey), "key", req.KeyID, "status", status)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(status)
-			_, _ = w.Write(body)
-			return
-		}
-		if !errors.Is(ferr, errNoHolder) {
-			slog.Warn("nostrconnect (connect form) forward failed; answering key_locked", "key", req.KeyID, "error", ferr)
-		}
-	}
-	if !h.signer.IsKeyLoaded(key.Pubkey) {
-		h.errorResponseCode(w, http.StatusConflict, "key_locked",
-			"Your signing key is locked on this server. Sign in with your password to unlock it.")
+	// The user approved explicitly in this form, so the holder records consent
+	// rather than asking again.
+	fwdBody, _ := json.Marshal(map[string]any{"uri": req.URI, "key_id": req.KeyID, "consent": true, "by_hand": true})
+	if !h.keyHereOrAnswered(w, r, claims, key, clientPubkey, fwdBody) {
 		return
 	}
+	logintime.Step(ctx, "key_unlock")
 
 	// The user approved explicitly in this form: record consent exactly as the
 	// forwarded path (and /nostrconnect/session) does, so later silent
 	// re-approval does not depend on which replica took the form.
-	if err := h.storage.RecordAppConsent(r.Context(), claims.UserID, clientPubkey, appName); err != nil {
-		slog.Warn("failed to record app consent", "error", err)
-		// Non-fatal: approve anyway so the user is not blocked.
-	}
-
-	if err := h.approveNostrConnect(r.Context(), key, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
+	if err := h.approveNostrConnect(r, key, true, "", clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
 		h.setPermissionFailed(w, key.Pubkey, clientPubkey, err)
 		return
 	}
@@ -4815,7 +4888,13 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 // approveNostrConnect stores permission and sends the NIP-46 connect response.
 // It is the shared approval path used by both the manual nostrconnect handler
 // and the SSO auto-approval handler (handleNostrConnectSession).
-func (h *Handler) approveNostrConnect(ctx context.Context, key *storage.Key, clientPubkey, relay, secret, appName, appURL, appImage string) error {
+//
+// recordConsent also notes the owner's consent for the client. Both writes wait for
+// the database's disk, so they run side by side, and the app hears that it is
+// connected as soon as the grant is there. A consent that could not be noted does
+// not stop the connection: it is only asked for again.
+func (h *Handler) approveNostrConnect(r *http.Request, key *storage.Key, recordConsent bool, sessionID, clientPubkey, relay, secret, appName, appURL, appImage string) error {
+	ctx := r.Context()
 	perm := &storage.Permission{
 		KeyID:      key.Pubkey,
 		UserPubkey: clientPubkey,
@@ -4823,12 +4902,92 @@ func (h *Handler) approveNostrConnect(ctx context.Context, key *storage.Key, cli
 		AppName:    appName,
 		AppURL:     appURL,
 		AppImage:   appImage,
+		SessionID:  sessionID,
 	}
-	if err := h.storage.SetPermission(ctx, perm); err != nil {
+	// Only a page that connected itself is known by the address of the request. An
+	// app approved in the form is a stranger's: the address is that of the form.
+	if sessionID != "" {
+		perm.ApprovedFrom = h.approvedFrom(r)
+	}
+	noted := make(chan struct{})
+	go func() {
+		defer close(noted)
+		defer safe.Recover("recording an app consent")
+		if !recordConsent {
+			return
+		}
+		if err := h.storage.RecordAppConsent(ctx, key.OwnerID, clientPubkey, appName); err != nil {
+			slog.Warn("failed to record app consent", "error", err)
+		}
+	}()
+	defer func() {
+		<-noted
+		logintime.Step(ctx, "consent_write_rest")
+	}()
+	err := h.storage.SetPermission(ctx, perm)
+	logintime.Step(ctx, "grant_write")
+	if err != nil {
 		return err
 	}
 	h.signer.SendNostrConnectResponse(ctx, key.Pubkey, clientPubkey, relay, secret)
+	logintime.Step(ctx, "ack")
+	logintime.Succeed(ctx)
 	return nil
+}
+
+// approvedFrom returns the host of the page that made the request, if it is one of
+// ours. A page cannot forge the Origin header, but a program that holds the sign-in
+// can: it is a hint for the person where the connection was made, never proof.
+func (h *Handler) approvedFrom(r *http.Request) string {
+	u, err := url.Parse(r.Header.Get("Origin"))
+	if err != nil || u.Scheme != "https" || !isAllowedOrigin(u.Scheme+"://"+u.Host, h.config) {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+// keyHereOrAnswered makes sure that this replica can serve a connection to key,
+// before anything is approved. Otherwise it answers the request and returns false:
+// with the answer of the replica that holds the key (which gets fwdBody), or with
+// 409 key_locked.
+//
+// A user-held key lives only in the memory of the replicas where it was opened.
+// Approved without it, the connection would answer 200 and never send the ack: the
+// app waited 30 seconds and then blamed the network. With key_locked it can ask for
+// the password at once.
+func (h *Handler) keyHereOrAnswered(w http.ResponseWriter, r *http.Request, claims *auth.JWTClaims, key *storage.Key, clientPubkey string, fwdBody []byte) bool {
+	if !h.signer.IsKeyLoaded(key.Pubkey) {
+		// Login answers before the key is unlocked; if that unlock is still
+		// running on this replica, wait for it instead of refusing.
+		h.keyLoads.wait(r.Context(), claims.UserID, keyUnlockWait)
+	}
+	if h.signer.IsKeyLoaded(key.Pubkey) {
+		return true
+	}
+	if h.forward != nil && !isForwarded(r.Context()) {
+		// Another replica may hold the key (the user's login ran there).
+		fr := forwardedRequest{Authorization: r.Header.Get("Authorization"), Body: fwdBody, Origin: r.Header.Get("Origin")}
+		if c, err := r.Cookie("auth_token"); err == nil {
+			fr.AuthCookie = c.Value
+		}
+		status, body, err := h.forward.forwardSession(r.Context(), key.Pubkey, fr)
+		if err == nil {
+			slog.Info("nostrconnect forwarded to the replica holding the key",
+				"client", shorten.ID(clientPubkey), "key", key.ID, "status", status)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(body)
+			return false
+		}
+		if !errors.Is(err, errNoHolder) {
+			slog.Warn("nostrconnect forward failed; answering key_locked", "key", key.ID, "error", err)
+		}
+	}
+	slog.Warn("nostrconnect refused: key not unlocked on this replica",
+		"client", shorten.ID(clientPubkey), "key", key.ID, "user", claims.UserID)
+	h.errorResponseCode(w, http.StatusConflict, "key_locked",
+		"Your signing key is locked on this server. Sign in with your password to unlock it.")
+	return false
 }
 
 // NostrConnectSessionRequest is the body for POST /api/v1/nostrconnect/session.
@@ -4837,6 +4996,7 @@ type NostrConnectSessionRequest struct {
 	URI     string `json:"uri"`               // nostrconnect:// URI from the connecting app
 	KeyID   string `json:"key_id"`            // ID of the signing key to authorize
 	Consent bool   `json:"consent,omitempty"` // If true, record consent and approve on first-time connections
+	ByHand  bool   `json:"by_hand,omitempty"` // Set between replicas only: approved in the connect form
 }
 
 // NostrConnectSessionResponse is returned when consent_required is false (auto-approved).
@@ -4866,11 +5026,15 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	ctx, timer := logintime.StartConnect(r.Context())
+	defer timer.Finish()
+	r = r.WithContext(ctx)
 	claims, err := h.validateAuthHeader(r)
 	if err != nil {
 		h.errorResponse(w, http.StatusUnauthorized, "invalid or missing token")
 		return
 	}
+	logintime.Step(ctx, "auth")
 
 	// Kept as bytes: if another replica holds the key, this exact body is
 	// forwarded to it (see forward.go).
@@ -4883,6 +5047,11 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		h.errorResponse(w, http.StatusBadRequest, "invalid request body")
 		return
+	}
+	// Between replicas only: the next one would believe it from a browser too.
+	if req.ByHand && !isForwarded(r.Context()) {
+		req.ByHand = false
+		rawBody, _ = json.Marshal(req)
 	}
 	if req.URI == "" {
 		h.errorResponse(w, http.StatusBadRequest, "uri is required")
@@ -4967,7 +5136,21 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 
 	// Load the signing key on-demand (cookie-SSO / post-restart have no password
 	// login to have loaded it), so the approval below can actually sign+publish.
+	logintime.Step(ctx, "key_read")
 	h.ensureNostrConnectKeyLoaded(r.Context(), claims.SessionID, claims.UserID, key)
+
+	if !h.keyHereOrAnswered(w, r, claims, key, clientPubkey, rawBody) {
+		return
+	}
+	logintime.Step(ctx, "key_unlock")
+
+	// This is how our own pages connect themselves: such a grant ends with the
+	// sign-in that made it. One approved in the connect form, and forwarded here
+	// by the replica that took it, is an app of the user's choice and stays.
+	session := claims.SessionID
+	if req.ByHand {
+		session = ""
+	}
 
 	// Check consent: does this user already trust this app?
 	hasConsent, err := h.storage.HasAppConsent(r.Context(), claims.UserID, clientPubkey)
@@ -4977,10 +5160,12 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		hasConsent = false
 	}
 
+	logintime.Step(ctx, "consent_read")
+
 	switch {
 	case hasConsent:
 		// Silent re-auth: prior consent exists, approve immediately.
-		if err := h.approveNostrConnect(r.Context(), key, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
+		if err := h.approveNostrConnect(r, key, false, session, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
 			h.setPermissionFailed(w, key.Pubkey, clientPubkey, err)
 			return
 		}
@@ -4996,11 +5181,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 
 	case req.Consent:
 		// First-time approval: user explicitly consented in the request.
-		if err := h.storage.RecordAppConsent(r.Context(), claims.UserID, clientPubkey, appName); err != nil {
-			slog.Warn("failed to record app consent", "error", err)
-			// Non-fatal: approve anyway so the user is not blocked.
-		}
-		if err := h.approveNostrConnect(r.Context(), key, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
+		if err := h.approveNostrConnect(r, key, true, session, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
 			h.setPermissionFailed(w, key.Pubkey, clientPubkey, err)
 			return
 		}
@@ -5027,63 +5208,12 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		})
 
 	default:
-		// GATE: refuse a session this process cannot actually serve.
-		//
-		// Every key here is USER-HELD (measured 2026-08-25: 6 vault, 2
-		// passphrase, 1 vault proxy — zero server-decryptable), so a key lives
-		// only in the memory of the replica that handled that user's login.
-		// Without this check the handler approved the session, answered 200,
-		// and then SendNostrConnectResponse found no key and returned
-		// silently — leaving the browser waiting 30 seconds for an ack that
-		// was never coming, and finally showing "Could not reach your signer"
-		// about a signer that was healthy the whole time.
-		//
-		// A 409 with a machine-readable code lets the client do the honest
-		// thing immediately: ask for the passphrase that unlocks the key,
-		// rather than blaming the network after half a minute.
-		if !h.signer.IsKeyLoaded(key.Pubkey) {
-			// Login answers before the key is unlocked; if that unlock is still
-			// running on this replica, wait for it instead of refusing.
-			h.keyLoads.wait(r.Context(), claims.UserID, keyUnlockWait)
-		}
-		if !h.signer.IsKeyLoaded(key.Pubkey) && h.forward != nil && !isForwarded(r.Context()) {
-			// Another replica may hold the key (the user's login ran there).
-			fr := forwardedRequest{Authorization: r.Header.Get("Authorization"), Body: rawBody}
-			if c, cerr := r.Cookie("auth_token"); cerr == nil {
-				fr.AuthCookie = c.Value
-			}
-			status, body, ferr := h.forward.forwardSession(r.Context(), key.Pubkey, fr)
-			if ferr == nil {
-				slog.Info("nostrconnect forwarded to the replica holding the key",
-					"client", shorten.ID(clientPubkey), "key", req.KeyID, "status", status)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(status)
-				_, _ = w.Write(body)
-				return
-			}
-			if !errors.Is(ferr, errNoHolder) {
-				slog.Warn("nostrconnect forward failed; answering key_locked",
-					"key", req.KeyID, "error", ferr)
-			}
-		}
-		if !h.signer.IsKeyLoaded(key.Pubkey) {
-			slog.Warn("nostrconnect refused: key not unlocked on this replica",
-				"client", shorten.ID(clientPubkey), "key", req.KeyID, "user", claims.UserID)
-			h.errorResponseCode(w, http.StatusConflict, "key_locked",
-				"Your signing key is locked on this server. Sign in with your password to unlock it.")
-			return
-		}
-
 		// Opt-OUT default (unified-auth-design §9): a valid signer session is
 		// the first-party gate, so auto-approve first-time connects silently
 		// (zero friction for normies) and record consent so the app is listed
 		// and revocable in Connected Apps. Users who want friction set
 		// RequireApproval on their key (handled by the case above).
-		if err := h.storage.RecordAppConsent(r.Context(), claims.UserID, clientPubkey, appName); err != nil {
-			slog.Warn("failed to record app consent", "error", err)
-			// Non-fatal: approve anyway so the user is not blocked.
-		}
-		if err := h.approveNostrConnect(r.Context(), key, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
+		if err := h.approveNostrConnect(r, key, true, session, clientPubkey, relay, secret, appName, appURL, appImage); err != nil {
 			h.setPermissionFailed(w, key.Pubkey, clientPubkey, err)
 			return
 		}

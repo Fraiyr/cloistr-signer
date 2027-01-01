@@ -120,6 +120,12 @@ func TestParse(t *testing.T) {
 		errContains string
 	}{
 		{
+			name:        "what looks like a sealed secret (crypto.SealBound) cannot be typed",
+			uri:         "enc2:AAAA",
+			wantErr:     true,
+			errContains: "must start with bunker://",
+		},
+		{
 			name:       "valid URI with relays and secret",
 			uri:        "bunker://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef?relay=wss%3A%2F%2Frelay.example.com&secret=abc123",
 			wantPubkey: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",

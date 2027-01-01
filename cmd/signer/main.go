@@ -70,16 +70,18 @@ func main() {
 	// Back user sessions with Dragonfly (CACHE_URL) instead of the shared camelot
 	// Postgres. Session create/read sits on the login and every-authenticated-
 	// request hot path; camelot's inherent write latency there stalls logins for
-	// seconds (edge 502). Dragonfly is in-cluster, HA, sub-ms. Graceful fallback:
-	// if CACHE_URL is unset or Dragonfly is unreachable at startup, sessions stay
-	// in Postgres (functional, just slow). Wrapped before defer so Close covers it.
+	// seconds (edge 502). Dragonfly is in-cluster, HA, sub-ms. Without CACHE_URL
+	// sessions stay in the database. With it, an unreachable cache stops this start:
+	// the sign-ins are in there, and starting without them would sign everybody out,
+	// keep new ones in the database, and end the replica this one replaces.
+	// Wrapped before defer so Close covers it.
 	if cfg.CacheURL != "" {
-		if wrapped, werr := sessionstore.New(store, cfg.CacheURL); werr != nil {
-			slog.Warn("Dragonfly session store unavailable; using Postgres-backed sessions", "error", werr)
-		} else {
-			store = wrapped
-			slog.Info("user sessions backed by Dragonfly", "url_present", true)
+		store, err = openSessionStore(store, cfg.CacheURL, sessionStoreWait)
+		if err != nil {
+			slog.Error("not starting without the session cache (Dragonfly, CACHE_URL); the next start tries again", "waited", sessionStoreWait.String(), "error", err)
+			os.Exit(1)
 		}
+		slog.Info("user sessions backed by Dragonfly", "url_present", true)
 	}
 	defer store.Close()
 
@@ -142,6 +144,9 @@ func main() {
 	if err != nil {
 		slog.Error("refusing to start", "error", err)
 		os.Exit(1)
+	}
+	if s, ok := store.(storage.SecretHolder); ok {
+		s.SetEncryptor(encryptor)
 	}
 	slog.Info("key encryption enabled")
 
@@ -597,6 +602,24 @@ func main() {
 }
 
 const signerIdentityKey = "signer_identity_privkey"
+
+// sessionStoreWait is how long a start waits for the session cache, which may be
+// electing a new master.
+const sessionStoreWait = time.Minute
+
+// openSessionStore puts the session cache in front of store, trying for wait.
+func openSessionStore(store storage.Storage, url string, wait time.Duration) (storage.Storage, error) {
+	for end := time.Now().Add(wait); ; time.Sleep(min(2*time.Second, wait)) {
+		wrapped, err := sessionstore.New(store, url)
+		if err == nil {
+			return wrapped, nil
+		}
+		if !time.Now().Before(end) {
+			return nil, err
+		}
+		slog.Warn("waiting for the session cache (Dragonfly, CACHE_URL) before starting", "gives_up_in", time.Until(end).Round(time.Second).String(), "error", err)
+	}
+}
 
 // loadOrGenerateSignerIdentity loads the signer's dedicated identity keypair from storage,
 // or generates a new one if it doesn't exist. This key is used for NIP-42 relay auth

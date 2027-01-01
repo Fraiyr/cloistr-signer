@@ -868,22 +868,19 @@ func (h *Handler) endSessions(ctx context.Context, userID, keep string) (int, er
 	return len(ended), errors.Join(errs...)
 }
 
-const (
-	revokeWait  = 3 * time.Second  // how long a sign-out waits for its tokens' revocation
-	revokeLimit = 15 * time.Minute // for all of them: an account can have thousands
-)
+// revokeLimit is for all tokens of a sign-out: an account can have thousands.
+const revokeLimit = 15 * time.Minute
 
 // revokeVaultTokens revokes the Vault tokens of sessions that are deleted
-// already. It goes on in the background after revokeWait.
+// already, in the background: the sign-out holds without it, and Vault can take
+// seconds.
 func (h *Handler) revokeVaultTokens(ctx context.Context, sessions []*storage.UserSession) {
 	if h.vaultClient == nil || !h.config.Vault.Enabled {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeLimit)
-	done := make(chan struct{})
 	go func() {
 		defer cancel()
-		defer close(done)
 		sem := make(chan struct{}, h.vaultRefreshConcurrency())
 		var wg sync.WaitGroup
 		for _, s := range sessions {
@@ -902,8 +899,4 @@ func (h *Handler) revokeVaultTokens(ctx context.Context, sessions []*storage.Use
 		}
 		wg.Wait()
 	}()
-	select {
-	case <-done:
-	case <-time.After(revokeWait):
-	}
 }
