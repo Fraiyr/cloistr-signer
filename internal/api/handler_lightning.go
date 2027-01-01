@@ -495,7 +495,7 @@ func (h *Handler) completeLightningLogin(w http.ResponseWriter, r *http.Request,
 
 	_ = h.storage.UpdateLastLogin(r.Context(), user.ID, time.Now())
 
-	slog.Info("lightning login successful", "user_id", user.ID, "username", user.Username)
+	slog.Info("lightning login successful", "user_id", user.ID)
 
 	for _, c := range extra {
 		if c != nil {

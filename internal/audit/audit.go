@@ -215,7 +215,8 @@ func logEvent(event *Event) {
 	if event.Actor != "" {
 		attrs = append(attrs, "actor", truncate(event.Actor, 20))
 	}
-	if event.Target != "" {
+	// A user event names its target by username, which no line holds.
+	if event.Target != "" && event.TargetType != "user" {
 		attrs = append(attrs, "target", truncate(event.Target, 20))
 	}
 	if event.Action != "" {
@@ -247,9 +248,13 @@ var podName = func() string {
 }()
 
 // logSignEvent writes the durable accountability record for one signing
-// request: who (account and client, full pubkeys), what (method, kind, d tag,
-// signed event id), where (pod), when, and the outcome. Never the event content.
+// request: who (the first characters of account and client key), what (method,
+// kind), where (pod), when, and the outcome. Never the event, its id or its d
+// tag. A gift wrap (1059, 1060) is a private message and gets no line.
 func logSignEvent(event *Event) {
+	if k := fmt.Sprint(event.Details["event_kind"]); k == "1059" || k == "1060" {
+		return
+	}
 	outcome := "signed"
 	if !event.Success {
 		outcome = "failed"
@@ -259,25 +264,19 @@ func logSignEvent(event *Event) {
 		"type", event.Type,
 		"success", event.Success,
 		"outcome", outcome,
-		"account_pubkey", event.Target,
-		"client_pubkey", event.Actor,
+		"account_pubkey", shorten.To(event.Target, 8),
+		"client_pubkey", shorten.To(event.Actor, 8),
 		"method", event.Details["method"],
 		"event_kind", event.Details["event_kind"],
-		"event_id", event.Details["event_id"],
 		"pod", podName,
 		"at", event.Timestamp.UTC().Format(time.RFC3339Nano),
 	}
 	if event.ErrorReason != "" {
 		attrs = append(attrs, "reason", event.ErrorReason)
 	}
-	// The d tag names an addressable event (a page, a list); capped, since the
-	// client chooses it. Never the content.
-	if d, ok := event.Details["d_tag"].(string); ok && d != "" {
-		attrs = append(attrs, "d_tag", truncate(d, maxDTagLogLen))
-	}
 	for _, k := range []string{"proxy_key", "upstream_pubkey", "delegate_pubkey"} {
 		if v, ok := event.Details[k]; ok {
-			attrs = append(attrs, k, v)
+			attrs = append(attrs, k, shorten.To(fmt.Sprint(v), 8))
 		}
 	}
 	if event.Success {
@@ -286,8 +285,6 @@ func logSignEvent(event *Event) {
 		slog.Warn("audit", attrs...)
 	}
 }
-
-const maxDTagLogLen = 200
 
 func truncate(s string, n int) string {
 	if len(s) <= n {

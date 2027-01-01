@@ -1768,7 +1768,7 @@ func (s *Signer) handleSignEvent(ctx context.Context, targetPubkey, privateKey, 
 		return "", err
 	}
 
-	slog.Info("signed event", "kind", event.Kind, "id", shorten.ID(event.ID))
+	slog.Info("signed event", "kind", event.Kind)
 	return string(data), nil
 }
 
@@ -2106,7 +2106,7 @@ func (s *Signer) handleFrostUserSignEvent(ctx context.Context, key *storage.Key,
 	if err != nil {
 		return "", err
 	}
-	slog.Info("FROST-signed event via cosign", "kind", event.Kind, "id", shorten.ID(event.ID), "key", shorten.ID(key.Pubkey))
+	slog.Info("FROST-signed event via cosign", "kind", event.Kind, "key", shorten.ID(key.Pubkey))
 	return string(data), nil
 }
 

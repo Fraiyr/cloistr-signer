@@ -23,12 +23,13 @@ const (
 	client = "4ae29c0ba74316541d7c0ffee000000000000000000000000000000000000002"
 )
 
-// The sign.completed log line is the durable accountability record: it must
-// carry full pubkeys, kind, event id, method, pod, time and outcome.
+// The sign.completed log line says when what was signed, and with what outcome,
+// and holds only the first characters of both keys: no event id, no d tag.
 func TestSignLine_CarriesAccountabilityFields(t *testing.T) {
 	buf := captureSlog(t)
 	e := NewSignEvent(EventSignCompleted, client, acct, "sign_event", 1, true, "")
 	e.Details["event_id"] = "eeee"
+	e.Details["d_tag"] = "my-page"
 	if err := NewMemoryLogger(10).Log(context.Background(), e); err != nil {
 		t.Fatal(err)
 	}
@@ -38,12 +39,17 @@ func TestSignLine_CarriesAccountabilityFields(t *testing.T) {
 		t.Fatalf("log line not JSON: %v: %s", err, buf.String())
 	}
 	want := map[string]any{
-		"type": "sign.completed", "account_pubkey": acct, "client_pubkey": client,
-		"method": "sign_event", "event_kind": float64(1), "event_id": "eeee", "outcome": "signed",
+		"type": "sign.completed", "account_pubkey": acct[:8], "client_pubkey": client[:8],
+		"method": "sign_event", "event_kind": float64(1), "outcome": "signed",
 	}
 	for k, v := range want {
 		if line[k] != v {
 			t.Errorf("%s = %v, want %v", k, line[k], v)
+		}
+	}
+	for _, never := range []string{acct, client, "eeee", "my-page"} {
+		if strings.Contains(buf.String(), never) {
+			t.Errorf("%q is in the line: %s", never, buf.String())
 		}
 	}
 	for _, k := range []string{"pod", "at"} {
@@ -69,8 +75,8 @@ func TestSignLine_FailureCarriesReason(t *testing.T) {
 func TestNonSignLine_Unchanged(t *testing.T) {
 	buf := captureSlog(t)
 	_ = NewMemoryLogger(10).Log(context.Background(), NewUserEvent("user.login", "u1", "alice", "login", true, "", ""))
-	if strings.Contains(buf.String(), "account_pubkey") {
-		t.Fatalf("user event got sign fields: %s", buf.String())
+	if strings.Contains(buf.String(), "account_pubkey") || strings.Contains(buf.String(), "alice") {
+		t.Fatalf("user event got sign fields or the username: %s", buf.String())
 	}
 }
 
@@ -88,25 +94,17 @@ func TestKeyExportedLine_ShowsFormat(t *testing.T) {
 	}
 }
 
-// The d tag reaches the durable log line, capped because the client chooses it.
-func TestSignLine_CarriesCappedDTag(t *testing.T) {
+// A gift wrap is a private message: no line of its own, but a record.
+func TestSignLine_NoneForPrivateMessages(t *testing.T) {
 	buf := captureSlog(t)
-	e := NewSignEvent(EventSignCompleted, client, acct, "sign_event", 30023, true, "")
-	e.Details["event_id"] = "eeee"
-	e.Details["d_tag"] = "my-page"
-	_ = NewMemoryLogger(10).Log(context.Background(), e)
-	var line map[string]any
-	_ = json.Unmarshal(buf.Bytes(), &line)
-	if line["d_tag"] != "my-page" {
-		t.Fatalf("d_tag = %v, want my-page", line["d_tag"])
+	l := NewMemoryLogger(10)
+	for _, k := range []int{1059, 1060} {
+		_ = l.Log(context.Background(), NewSignEvent(EventSignCompleted, client, acct, "sign_event", k, true, ""))
 	}
-
-	buf.Reset()
-	e.Details["d_tag"] = strings.Repeat("x", 5000)
-	_ = NewMemoryLogger(10).Log(context.Background(), e)
-	line = nil
-	_ = json.Unmarshal(buf.Bytes(), &line)
-	if d, _ := line["d_tag"].(string); len(d) > maxDTagLogLen+3 || !strings.HasPrefix(d, "xxx") {
-		t.Fatalf("d_tag logged as %d chars, want capped at %d", len(d), maxDTagLogLen)
+	if buf.Len() != 0 {
+		t.Errorf("logged: %s", buf.String())
+	}
+	if got, _ := l.Query(context.Background(), &Filter{}); len(got) != 2 {
+		t.Errorf("records = %d, want 2", len(got))
 	}
 }

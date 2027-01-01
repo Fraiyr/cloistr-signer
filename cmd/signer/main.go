@@ -25,6 +25,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/discovery"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/frost"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/keyloc"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/logsafe"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
@@ -42,10 +43,8 @@ import (
 
 func main() {
 	// Setup structured logging
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
-	}))
-	slog.SetDefault(logger)
+	// Every line goes through the mask; LOG_LEVEL sets the level, info by default.
+	logsafe.Install(os.Stdout, logsafe.Level())
 
 	slog.Info("starting coldforge-signer")
 
@@ -681,7 +680,7 @@ func loadOrGenerateSignerIdentity(ctx context.Context, store storage.Storage, en
 	if err := store.SetSetting(ctx, signerIdentityKey, encrypted); err != nil {
 		return "", "", fmt.Errorf("store signer identity: %w", err)
 	}
-	slog.Info("generated new signer identity", "pubkey", pubkey)
+	slog.Info("generated new signer identity", "pubkey", shorten.ID(pubkey))
 	return privkey, pubkey, nil
 }
 
@@ -711,9 +710,9 @@ func loadStoredSignerIdentity(ctx context.Context, store storage.Storage, encryp
 		if err := store.SetSetting(ctx, signerIdentityKey, encrypted); err != nil {
 			return "", "", fmt.Errorf("re-store legacy plaintext signer identity encrypted: %w", err)
 		}
-		slog.Warn("signer identity was stored in plaintext; re-stored encrypted", "pubkey", pubkey)
+		slog.Warn("signer identity was stored in plaintext; re-stored encrypted", "pubkey", shorten.ID(pubkey))
 	}
-	slog.Info("loaded signer identity", "pubkey", pubkey)
+	slog.Info("loaded signer identity", "pubkey", shorten.ID(pubkey))
 	return privkey, pubkey, nil
 }
 

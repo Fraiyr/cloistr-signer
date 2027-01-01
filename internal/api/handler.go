@@ -890,7 +890,7 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	// Register key with signer for immediate use
 	h.signer.RegisterKey(pubkey, privateKey)
 
-	slog.Info("created key", "name", req.Name, "pubkey", shorten.ID(pubkey))
+	slog.Info("created key", "pubkey", shorten.ID(pubkey))
 
 	h.jsonResponse(w, http.StatusCreated, KeyResponse{
 		ID:              key.ID,
@@ -1013,7 +1013,6 @@ func (h *Handler) handleCreateProxyKey(w http.ResponseWriter, r *http.Request, r
 	h.signer.RegisterProxyKey(localPubkey, localPrivateKey, req.BunkerURI)
 
 	slog.Info("created proxy key",
-		"name", req.Name,
 		"local_pubkey", shorten.ID(localPubkey),
 		"upstream_pubkey", shorten.ID(uri.SignerPubkey),
 	)
@@ -1262,7 +1261,7 @@ func (h *Handler) handleSetPrimaryKey(w http.ResponseWriter, r *http.Request, id
 		h.reconcilePlatformIdentity(r.Context(), user)
 	}
 
-	slog.Info("primary key changed", "key_id", id, "pubkey", key.Pubkey, "owner", claims.UserID)
+	slog.Info("primary key changed", "key_id", id, "pubkey", shorten.ID(key.Pubkey), "owner", claims.UserID)
 	h.jsonResponse(w, http.StatusOK, map[string]any{
 		"id":         key.ID,
 		"pubkey":     key.Pubkey,
@@ -1681,7 +1680,7 @@ func (h *Handler) handleUpdatePermissionName(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	slog.Info("updated permission name", "key", keyID, "user", shorten.ID(pubkey), "name", req.CustomName)
+	slog.Info("updated permission name", "key", keyID, "user", shorten.ID(pubkey))
 	h.jsonResponse(w, http.StatusOK, map[string]string{"status": "updated"})
 }
 
@@ -2327,10 +2326,10 @@ func (h *Handler) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 		signingPubkey = primaryKey.Pubkey
 	}
 	if signingPubkey != "" {
-		slog.Info("user registered", "username", req.Username, "user_id", userID,
+		slog.Info("user registered", "user_id", userID,
 			"signing_pubkey", shorten.ID(signingPubkey), "derived_pubkey", shorten.ID(user.Pubkey))
 	} else {
-		slog.Info("user registered", "username", req.Username, "user_id", userID,
+		slog.Info("user registered", "user_id", userID,
 			"derived_pubkey", shorten.ID(user.Pubkey), "signing_pubkey", "none")
 	}
 
@@ -2583,7 +2582,7 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 	}(user.ID)
 
 	// Logged by lt.Finish once the response is written, with duration_ms.
-	lt.Succeed("username", req.Username, "user_id", user.ID)
+	lt.Succeed("user_id", user.ID)
 
 	// Set parent-domain session cookie so other *.cloistr.xyz subdomains share
 	// the auth session (cross-subdomain SSO, unified-auth-design §5).
@@ -3168,7 +3167,7 @@ func (h *Handler) handleUserChangePassword(w http.ResponseWriter, r *http.Reques
 		http.SetCookie(w, clearSplitHalfCookie())
 	}
 
-	slog.Info("password changed", "username", user.Username, "user_id", user.ID, "keys_rewrapped", rewrapped,
+	slog.Info("password changed", "user_id", user.ID, "keys_rewrapped", rewrapped,
 		"sessions_ended", ended, "seals_dropped", dropped, "resealed", stay != nil)
 
 	if endErr != nil {
@@ -3404,7 +3403,7 @@ func (h *Handler) handleMFAVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slog.Info("MFA enabled", "username", user.Username, "user_id", user.ID)
+	slog.Info("MFA enabled", "user_id", user.ID)
 
 	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "MFA enabled successfully"})
 }
@@ -3462,7 +3461,7 @@ func (h *Handler) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slog.Info("MFA disabled", "username", user.Username, "user_id", user.ID)
+	slog.Info("MFA disabled", "user_id", user.ID)
 
 	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "MFA disabled successfully"})
 }
@@ -4905,7 +4904,6 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("nostrconnect established",
-		"app", appName,
 		"client", shorten.ID(clientPubkey),
 		"key", req.KeyID,
 		"relay", relay,
@@ -5205,7 +5203,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		slog.Info("nostrconnect auto-approved (prior consent)",
-			"app", appName, "client", shorten.ID(clientPubkey), "key", req.KeyID)
+			"client", shorten.ID(clientPubkey), "key", req.KeyID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			Success:      true,
 			AppName:      appName,
@@ -5221,7 +5219,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		slog.Info("nostrconnect approved with first-time consent",
-			"app", appName, "client", shorten.ID(clientPubkey), "key", req.KeyID)
+			"client", shorten.ID(clientPubkey), "key", req.KeyID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			Success:      true,
 			AppName:      appName,
@@ -5235,7 +5233,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		// require explicit approval for new app connections. Ask the client to
 		// show a consent prompt, then re-POST with consent=true.
 		slog.Info("nostrconnect consent required (key requires approval)",
-			"app", appName, "client", shorten.ID(clientPubkey), "user", claims.UserID)
+			"client", shorten.ID(clientPubkey), "user", claims.UserID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			ConsentRequired: true,
 			AppID:           clientPubkey,
@@ -5253,7 +5251,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		slog.Info("nostrconnect auto-approved (opt-out default)",
-			"app", appName, "client", shorten.ID(clientPubkey), "key", req.KeyID)
+			"client", shorten.ID(clientPubkey), "key", req.KeyID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			Success:      true,
 			AppName:      appName,
@@ -5739,8 +5737,7 @@ func (h *Handler) handleCreateFrostKey(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("created FROST key",
 		"id", result.FrostKey.ID,
-		"name", result.FrostKey.Name,
-		"pubkey", result.FrostKey.Pubkey,
+		"pubkey", shorten.ID(result.FrostKey.Pubkey),
 		"threshold", result.FrostKey.Threshold,
 		"total_shares", result.FrostKey.TotalShares,
 	)

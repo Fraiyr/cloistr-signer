@@ -266,9 +266,9 @@ func (h *Handler) handleRecoveryChallenge(w http.ResponseWriter, r *http.Request
 			h.errorResponse(w, http.StatusInternalServerError, "failed to issue challenge")
 			return
 		}
-		slog.Info("recovery challenge issued", "user_id", user.ID, "username", username)
+		slog.Info("recovery challenge issued", "user_id", user.ID)
 	} else {
-		slog.Info("recovery challenge requested for unknown account", "username", username)
+		slog.Info("recovery challenge requested for unknown account")
 	}
 
 	h.jsonResponse(w, http.StatusOK, recoveryChallengeResponse{Challenge: nonce, ExpiresAt: expiresAt})
@@ -440,7 +440,7 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 	}
 
 	slog.Info("account recovered via nsec proof",
-		"user_id", user.ID, "username", user.Username,
+		"user_id", user.ID,
 		"proven_pubkey", safePubkeyPrefix(pubkey),
 		"keys_recovered", recovered, "keys_stranded", len(stranded),
 		"vault_credential_reset", vaultReset, "all_access_ended", endErr == nil)

@@ -439,7 +439,7 @@ func (h *Handler) cmdCreateKey(ctx context.Context, name string) string {
 	// Register with signer for immediate use
 	h.keyCreator.RegisterKey(pubkey, privateKey)
 
-	slog.Info("admin created key", "name", name, "pubkey", shorten.ID(pubkey))
+	slog.Info("admin created key", "pubkey", shorten.ID(pubkey))
 
 	return fmt.Sprintf(`✅ Key Created
 
@@ -468,7 +468,7 @@ func (h *Handler) cmdDeleteKey(ctx context.Context, id string) string {
 		return fmt.Sprintf("Error deleting key: %v", err)
 	}
 
-	slog.Info("admin deleted key", "id", id, "name", key.Name)
+	slog.Info("admin deleted key", "id", id)
 
 	return fmt.Sprintf("✅ Key deleted: %s (%s)", key.Name, id)
 }

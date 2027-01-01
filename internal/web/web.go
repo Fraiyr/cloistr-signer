@@ -1091,7 +1091,7 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, h.newAuthCookie(token, expiresAt))
 
 	// Logged by lt.Finish once the response is written, with duration_ms.
-	lt.Succeed("username", user.Username, "remember", req.Remember)
+	lt.Succeed("user_id", user.ID, "remember", req.Remember)
 
 	h.jsonResponse(w, http.StatusOK, map[string]interface{}{
 		"success":  true,
