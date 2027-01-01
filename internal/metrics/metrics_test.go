@@ -287,34 +287,34 @@ func TestIndexOf(t *testing.T) {
 // RecordSigningRequest Tests
 
 func TestRecordSigningRequest_Success(t *testing.T) {
-	initialValue := getCounterValue(SigningRequestsTotal, "sign_event", "success")
+	initialValue := getCounterValue(SigningRequestsTotal, "request", "success")
 
 	RecordSigningRequest("sign_event", true)
 
-	finalValue := getCounterValue(SigningRequestsTotal, "sign_event", "success")
+	finalValue := getCounterValue(SigningRequestsTotal, "request", "success")
 	if finalValue != initialValue+1 {
 		t.Errorf("RecordSigningRequest(success) did not increment counter, got %f, want %f", finalValue, initialValue+1)
 	}
 }
 
 func TestRecordSigningRequest_Error(t *testing.T) {
-	initialValue := getCounterValue(SigningRequestsTotal, "sign_event", "error")
+	initialValue := getCounterValue(SigningRequestsTotal, "request", "error")
 
 	RecordSigningRequest("sign_event", false)
 
-	finalValue := getCounterValue(SigningRequestsTotal, "sign_event", "error")
+	finalValue := getCounterValue(SigningRequestsTotal, "request", "error")
 	if finalValue != initialValue+1 {
 		t.Errorf("RecordSigningRequest(error) did not increment counter, got %f, want %f", finalValue, initialValue+1)
 	}
 }
 
 func TestRecordSigningRequest_DifferentMethods(t *testing.T) {
-	methods := []string{"ping", "get_public_key", "nip04_encrypt", "nip44_decrypt"}
-
-	for _, method := range methods {
-		initialValue := getCounterValue(SigningRequestsTotal, method, "success")
+	// Signing and encrypting count as one, and a client's own text is no label.
+	for method, label := range map[string]string{"ping": "ping", "get_public_key": "get_public_key", "sign_event": "request",
+		"nip04_encrypt": "request", "nip44_decrypt": "request", "made-up-by-a-client": "other"} {
+		initialValue := getCounterValue(SigningRequestsTotal, label, "success")
 		RecordSigningRequest(method, true)
-		finalValue := getCounterValue(SigningRequestsTotal, method, "success")
+		finalValue := getCounterValue(SigningRequestsTotal, label, "success")
 
 		if finalValue != initialValue+1 {
 			t.Errorf("RecordSigningRequest(%s) did not increment counter", method)

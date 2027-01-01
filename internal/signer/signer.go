@@ -890,7 +890,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 	if permErr == nil {
 		// Check if method is allowed
 		if !s.isMethodAllowed(perm, request.Method) {
-			slog.Warn("method not allowed", "method", request.Method, "client", shorten.ID(clientPubkey))
+			slog.Warn("method not allowed", "client", shorten.ID(clientPubkey))
 			s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, "method not allowed", useNIP44)
 			return
 		}
@@ -939,7 +939,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 	// ErrNotAuthorized for "expired" and for "never existed" alike.
 	// ErrPermissionExpired wraps ErrNotAuthorized, so nothing else changes.
 	if errors.Is(permErr, storage.ErrPermissionExpired) {
-		slog.Warn("grant expired", "client", shorten.ID(clientPubkey), "method", request.Method)
+		slog.Warn("grant expired", "client", shorten.ID(clientPubkey))
 		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, "grant expired", useNIP44)
 		return
 	}
@@ -955,7 +955,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 		}
 		result, err := s.handleRequest(ctx, targetPubkey, privateKey, clientPubkey, request, fullPerm)
 		if err != nil {
-			slog.Error("request handling failed", "method", request.Method, "error", err)
+			slog.Error("request handling failed", "error", err)
 			s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, err.Error(), useNIP44)
 			return
 		}
@@ -972,7 +972,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 
 	// Said plainly, so that the page asks to sign in again instead of failing.
 	if errors.Is(permErr, storage.ErrSignInEnded) {
-		slog.Info("refused: the grant's sign-in has ended", "client", shorten.ID(clientPubkey), "method", request.Method)
+		slog.Info("refused: the grant's sign-in has ended", "client", shorten.ID(clientPubkey))
 		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, SignInEndedRefusal, useNIP44)
 		return
 	}
@@ -981,7 +981,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 	// temporary Methods:["*"] permission when RequireApproval was false, letting
 	// any relay peer sign with any held key.
 	if !s.shouldRequireApproval(ctx, targetPubkey, nil) {
-		slog.Warn("unknown client refused (no grant exists)", "client", shorten.ID(clientPubkey), "method", request.Method)
+		slog.Warn("unknown client refused (no grant exists)", "client", shorten.ID(clientPubkey))
 		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, "unauthorized", useNIP44)
 		return
 	}
@@ -1156,7 +1156,6 @@ func (s *Signer) checkPolicyUsage(ctx context.Context, policyID, method string) 
 			if rule.MaxUsage > 0 && rule.CurrentUsage >= rule.MaxUsage {
 				slog.Warn("policy usage limit exceeded",
 					"policy_id", policyID,
-					"method", method,
 					"current", rule.CurrentUsage,
 					"max", rule.MaxUsage,
 				)
@@ -2832,7 +2831,7 @@ func (s *Signer) ApproveRequest(requestID string, pendingReq *storage.PendingReq
 	// Signal approval
 	select {
 	case reqCtx.resultChan <- authResult{approved: true, perm: reqCtx.perm}:
-		slog.Info("request approved", "request_id", requestID, "method", pendingReq.Method)
+		slog.Info("request approved", "request_id", requestID)
 	default:
 		slog.Warn("approve request: could not send result, channel may be closed", "request_id", requestID)
 	}
@@ -2852,7 +2851,7 @@ func (s *Signer) DenyRequest(requestID string, pendingReq *storage.PendingReques
 	// Signal denial
 	select {
 	case reqCtx.resultChan <- authResult{approved: false}:
-		slog.Info("request denied", "request_id", requestID, "method", pendingReq.Method)
+		slog.Info("request denied", "request_id", requestID)
 	default:
 		slog.Warn("deny request: could not send result, channel may be closed", "request_id", requestID)
 	}

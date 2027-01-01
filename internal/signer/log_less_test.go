@@ -143,6 +143,7 @@ func TestLogs_APrivateMessageNamesNobody(t *testing.T) {
 		{Method: "sign_event", Params: []string{event(4)}},
 		{Method: "sign_event", Params: []string{event(1059)}}, // refused by the grant
 		{Method: "batch_sign", Params: []string{event(13), event(4)}},
+		{Method: "nip04_decrypt", Params: []string{friend, "x"}}, // refused: not in the grant
 	}
 	for _, c := range calls {
 		c.ID = "r"
@@ -167,7 +168,12 @@ func TestLogs_APrivateMessageNamesNobody(t *testing.T) {
 	if n, _ := s.auditLogger.Query(t.Context(), &audit.Filter{Types: []audit.EventType{audit.EventSignCompleted}}); len(n) < 4 {
 		t.Errorf("signatures recorded = %d, want at least the 4 seals and old messages", len(n))
 	}
-	for what, v := range map[string]string{"account": pk[:8], "app": client[:8], "friend": friend[:8], "an encryption": "nip44_", "an old encryption": "nip04_", "the audit line": `"msg":"audit"`, "the signing method": "sign_event"} {
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, client[:8]) && !strings.Contains(l, `"msg":"method not allowed"`) {
+			t.Errorf("the app is in a line: %s", l)
+		}
+	}
+	for what, v := range map[string]string{"account": pk[:8], "friend": friend[:8], "an encryption": "nip44_", "an old encryption": "nip04_", "the audit line": `"msg":"audit"`, "the signing method": "sign_event"} {
 		for _, l := range strings.Split(out, "\n") {
 			if strings.Contains(l, v) {
 				t.Errorf("%s is in a line: %s", what, l)
