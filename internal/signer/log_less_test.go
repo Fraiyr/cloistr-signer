@@ -66,7 +66,7 @@ func TestLogs_HoldNothingAboutARequest(t *testing.T) {
 		reqID   = "request-id-chosen-by-the-app"
 	)
 	var ids []string
-	for _, kind := range []int{1, 30023, 4} {
+	for _, kind := range []int{1, 30023, 7} {
 		inner, _ := json.Marshal(map[string]any{"kind": kind, "content": content, "created_at": time.Now().Unix(), "tags": [][]string{{"d", page}}})
 		req, _ := json.Marshal(map[string]any{"id": reqID, "method": "sign_event", "params": []string{string(inner)}})
 		enc, err := nip44.Encrypt(string(req), conv)
@@ -96,6 +96,82 @@ func TestLogs_HoldNothingAboutARequest(t *testing.T) {
 	} {
 		if strings.Contains(out, v) {
 			t.Errorf("the %s is in the log:\n%s", what, out)
+		}
+	}
+}
+
+// Sending and reading a private message leaves no line that names the account,
+// the app or what was done: not for the encryption, not for the seal, and not
+// for a refused one. That two requests came, at some time, is all that stays.
+func TestLogs_APrivateMessageNamesNobody(t *testing.T) {
+	logs := &lockedLog{}
+	prev := slog.Default()
+	slog.SetDefault(logsafe.New(logs, slog.LevelDebug))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	store := storage.NewMemoryStorage()
+	s := New(&config.Config{}, store, relay.NewClient(nil), nil, nil, nil, audit.NewMemoryLogger(100))
+	sk, clientSK := nostr.GeneratePrivateKey(), nostr.GeneratePrivateKey()
+	pk, _ := nostr.GetPublicKey(sk)
+	client, _ := nostr.GetPublicKey(clientSK)
+	friend, _ := nostr.GetPublicKey(nostr.GeneratePrivateKey())
+	s.keys[pk] = sk
+	if err := store.CreateKey(t.Context(), &storage.Key{ID: "k1", Name: "k", Pubkey: pk, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetPermission(t.Context(), &storage.Permission{KeyID: pk, UserPubkey: client, CreatedAt: time.Now(),
+		Methods: []string{"sign_event", "batch_sign", "nip04_encrypt", "nip44_encrypt", "nip44_decrypt"}, AllowedKinds: []int{4, 13}}); err != nil {
+		t.Fatal(err)
+	}
+	conv, err := nip44.GenerateConversationKey(pk, clientSK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := func(kind int) string {
+		b, _ := json.Marshal(map[string]any{"kind": kind, "content": "sealed", "created_at": time.Now().Unix(), "tags": [][]string{}})
+		return string(b)
+	}
+	// The first request of a key opens its relay connection, which has a line with
+	// the key; here as in production that is done before.
+	s.keyRelayManager.GetClient(t.Context(), pk, sk, nil)
+	before := len(logs.String())
+	calls := []NIP46Request{
+		{Method: "nip44_encrypt", Params: []string{friend, "hello"}},
+		{Method: "nip04_encrypt", Params: []string{friend, "hello"}},
+		{Method: "nip44_decrypt", Params: []string{friend, "not a message"}},
+		{Method: "sign_event", Params: []string{event(13)}},
+		{Method: "sign_event", Params: []string{event(4)}},
+		{Method: "sign_event", Params: []string{event(1059)}}, // refused by the grant
+		{Method: "batch_sign", Params: []string{event(13), event(4)}},
+	}
+	for _, c := range calls {
+		c.ID = "r"
+		req, _ := json.Marshal(c)
+		enc, err := nip44.Encrypt(string(req), conv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev := &nostr.Event{Kind: KindNIP46Request, CreatedAt: nostr.Now(), Content: enc, Tags: nostr.Tags{{"p", pk}}}
+		if err := ev.Sign(clientSK); err != nil {
+			t.Fatal(err)
+		}
+		s.handleEventWithRelay(ev, "")
+	}
+	for end := time.Now().Add(10 * time.Second); strings.Count(logs.String(), `"msg":"request completed"`) < len(calls) && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	out := logs.String()[before:]
+	if n := strings.Count(out, `"msg":"request completed"`); n != len(calls) {
+		t.Fatalf("%d of %d requests completed:\n%s", n, len(calls), out)
+	}
+	if n, _ := s.auditLogger.Query(t.Context(), &audit.Filter{Types: []audit.EventType{audit.EventSignCompleted}}); len(n) < 4 {
+		t.Errorf("signatures recorded = %d, want at least the 4 seals and old messages", len(n))
+	}
+	for what, v := range map[string]string{"account": pk[:8], "app": client[:8], "friend": friend[:8], "an encryption": "nip44_", "an old encryption": "nip04_", "the audit line": `"msg":"audit"`, "the signing method": "sign_event"} {
+		for _, l := range strings.Split(out, "\n") {
+			if strings.Contains(l, v) {
+				t.Errorf("%s is in a line: %s", what, l)
+			}
 		}
 	}
 }

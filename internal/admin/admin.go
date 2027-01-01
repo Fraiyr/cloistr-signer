@@ -529,7 +529,7 @@ func (h *Handler) cmdApprove(ctx context.Context, requestID string) string {
 	// Notify the signer to process approval
 	h.reqHandler.ApproveRequest(requestID, req)
 
-	slog.Info("admin approved request", "id", requestID, "method", req.Method)
+	slog.Info("admin approved request", "id", requestID)
 
 	return fmt.Sprintf("✅ Request approved: %s\nMethod: %s\nClient: %s",
 		requestID,
@@ -553,7 +553,7 @@ func (h *Handler) cmdDeny(ctx context.Context, requestID string) string {
 	// Notify the signer to deny
 	h.reqHandler.DenyRequest(requestID, req)
 
-	slog.Info("admin denied request", "id", requestID, "method", req.Method)
+	slog.Info("admin denied request", "id", requestID)
 
 	return fmt.Sprintf("❌ Request denied: %s\nMethod: %s\nClient: %s",
 		requestID,

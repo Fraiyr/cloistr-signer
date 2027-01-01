@@ -36,15 +36,15 @@ var dropped = map[string]bool{
 var shortened = map[string]bool{"request_id": true, "event_id": true}
 
 var (
-	urlRe    = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9+.-]*)://[^\s"'<>\\]+`)
+	urlRe    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*)://[^\s"'<>\\]+`)
 	emailRe  = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+`)
-	bearerRe = regexp.MustCompile(`(?i)\b(bearer|basic|nostr)\s+[A-Za-z0-9+/_=.-]{16,}`)
-	jwtRe    = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*`)
-	vaultRe  = regexp.MustCompile(`\b(hv[sbr]|s)\.[A-Za-z0-9_-]{20,}`)
-	secretRe = regexp.MustCompile(`(?i)\b(password|passwd|secret|token)=[^\s&"']+`)
-	bechRe   = regexp.MustCompile(`\b(nsec|ncryptsec|npub|nprofile|note|nevent|naddr)1[02-9ac-hj-np-z]{8,}`)
-	hexRe    = regexp.MustCompile(`\b[0-9a-fA-F]{16,}\b(\.\.\.)?`)
-	ipv4Re   = regexp.MustCompile(`\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b`)
+	bearerRe = regexp.MustCompile(`(?i)(bearer|basic|nostr)\s+[A-Za-z0-9+/_=.-]{16,}`)
+	jwtRe    = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{6,}(\.[A-Za-z0-9_-]+)*`)
+	vaultRe  = regexp.MustCompile(`(hv[sbr]|\bs)\.[A-Za-z0-9_-]{20,}`)
+	secretRe = regexp.MustCompile(`(?i)(password|passwd|secret|token)=[^\s&"']+`)
+	bechRe   = regexp.MustCompile(`(nsec|ncryptsec|npub|nprofile|note|nevent|naddr)1[02-9ac-hj-np-z]{8,}`)
+	hexRe    = regexp.MustCompile(`[0-9a-fA-F]{16,}(\.\.\.)?`)
+	ipv4Re   = regexp.MustCompile(`\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}`)
 	ipv6Re   = regexp.MustCompile(`[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}`)
 )
 

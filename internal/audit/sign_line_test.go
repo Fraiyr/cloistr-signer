@@ -61,12 +61,12 @@ func TestSignLine_CarriesAccountabilityFields(t *testing.T) {
 
 func TestSignLine_FailureCarriesReason(t *testing.T) {
 	buf := captureSlog(t)
-	e := NewSignEvent(EventSignFailed, client, acct, "sign_event", 4, false, "kind 4 not allowed")
+	e := NewSignEvent(EventSignFailed, client, acct, "sign_event", 7, false, "kind 7 not allowed")
 	_ = NewMemoryLogger(10).Log(context.Background(), e)
 
 	var line map[string]any
 	_ = json.Unmarshal(buf.Bytes(), &line)
-	if line["outcome"] != "failed" || line["reason"] != "kind 4 not allowed" {
+	if line["outcome"] != "failed" || line["reason"] != "kind 7 not allowed" {
 		t.Fatalf("outcome/reason = %v/%v, want failed/\"kind 4 not allowed\"", line["outcome"], line["reason"])
 	}
 }
@@ -94,17 +94,25 @@ func TestKeyExportedLine_ShowsFormat(t *testing.T) {
 	}
 }
 
-// A gift wrap is a private message: no line of its own, but a record.
+// The kinds of a private message: no line, signed or refused, but a record.
 func TestSignLine_NoneForPrivateMessages(t *testing.T) {
 	buf := captureSlog(t)
-	l := NewMemoryLogger(10)
-	for _, k := range []int{1059, 1060} {
+	l := NewMemoryLogger(100)
+	for _, k := range []int{4, 13, 14, 15, 1059, 1060} {
 		_ = l.Log(context.Background(), NewSignEvent(EventSignCompleted, client, acct, "sign_event", k, true, ""))
+		_ = l.Log(context.Background(), NewSignEvent(EventSignFailed, client, acct, "batch_sign", k, false, "no"))
+	}
+	for _, m := range []string{"nip44_encrypt", "nip04_decrypt", "cloistr_ecdh_tag"} {
+		_ = l.Log(context.Background(), NewSignEvent(EventSignCompleted, client, acct, m, 0, true, ""))
 	}
 	if buf.Len() != 0 {
 		t.Errorf("logged: %s", buf.String())
 	}
-	if got, _ := l.Query(context.Background(), &Filter{}); len(got) != 2 {
-		t.Errorf("records = %d, want 2", len(got))
+	_ = l.Log(context.Background(), NewSignEvent(EventSignFailed, client, acct, "batch_sign", 1, false, "kind 13 not allowed at index 2"))
+	if s := buf.String(); s == "" || strings.Contains(s, "13 not allowed") {
+		t.Errorf("refused batch: %s", s)
+	}
+	if got, _ := l.Query(context.Background(), &Filter{}); len(got) != 16 {
+		t.Errorf("records = %d, want 16", len(got))
 	}
 }

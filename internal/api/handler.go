@@ -1960,7 +1960,6 @@ func (h *Handler) handleApproveRequest(w http.ResponseWriter, r *http.Request, r
 	slog.Info("approved request",
 		"id", requestID,
 		"client", shorten.ID(pendingReq.ClientPubkey),
-		"method", pendingReq.Method,
 		"remember", input.Remember,
 	)
 
@@ -1997,7 +1996,6 @@ func (h *Handler) handleDenyRequest(w http.ResponseWriter, r *http.Request, requ
 	slog.Info("denied request",
 		"id", requestID,
 		"client", shorten.ID(pendingReq.ClientPubkey),
-		"method", pendingReq.Method,
 	)
 
 	h.jsonResponse(w, http.StatusOK, map[string]string{

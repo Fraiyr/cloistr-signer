@@ -247,13 +247,20 @@ var podName = func() string {
 	return "unknown"
 }()
 
+// privateKinds make up private messages: the old form (4), the seal (13), the
+// message and the file inside it (14, 15), and the gift wraps (1059, 1060).
+var privateKinds = map[string]bool{"4": true, "13": true, "14": true, "15": true, "1059": true, "1060": true}
+
 // logSignEvent writes the durable accountability record for one signing
 // request: who (the first characters of account and client key), what (method,
 // kind), where (pod), when, and the outcome. Never the event, its id or its d
-// tag. A gift wrap (1059, 1060) is a private message and gets no line.
+// tag. The kinds of a private message get no line, signed or refused: every
+// message has its seal signed with the person's own key, so a line would say
+// "this account sent a private message at this second".
 func logSignEvent(event *Event) {
-	if k := fmt.Sprint(event.Details["event_kind"]); k == "1059" || k == "1060" {
-		return
+	method := fmt.Sprint(event.Details["method"])
+	if privateKinds[fmt.Sprint(event.Details["event_kind"])] || (method != "sign_event" && method != "batch_sign") {
+		return // the metrics count every method, without the account
 	}
 	outcome := "signed"
 	if !event.Success {
@@ -271,7 +278,9 @@ func logSignEvent(event *Event) {
 		"pod", podName,
 		"at", event.Timestamp.UTC().Format(time.RFC3339Nano),
 	}
-	if event.ErrorReason != "" {
+	// A refused batch is recorded with its first kind; the reason may name
+	// another one of it.
+	if event.ErrorReason != "" && method != "batch_sign" {
 		attrs = append(attrs, "reason", event.ErrorReason)
 	}
 	for _, k := range []string{"proxy_key", "upstream_pubkey", "delegate_pubkey"} {
