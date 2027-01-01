@@ -27,6 +27,9 @@ type Relay struct {
 	holdEOSE bool
 	held     []func()
 	subs     map[*sub]struct{}
+	conns    map[*conn]struct{}
+	down     bool
+	dials    int
 }
 
 type sub struct {
@@ -50,13 +53,39 @@ func (c *conn) send(env nostr.Envelope) {
 }
 
 func New(t testing.TB) *Relay {
-	r := &Relay{subs: make(map[*sub]struct{})}
+	r := &Relay{subs: make(map[*sub]struct{}), conns: make(map[*conn]struct{})}
 	r.srv = httptest.NewServer(http.HandlerFunc(r.serve))
 	t.Cleanup(r.srv.Close)
 	return r
 }
 
 func (r *Relay) URL() string { return "ws" + strings.TrimPrefix(r.srv.URL, "http") }
+
+// Down cuts every connection and refuses new ones until it is called with false.
+func (r *Relay) Down(down bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.down = down
+	if down {
+		for c := range r.conns {
+			_ = c.ws.CloseNow()
+		}
+	}
+}
+
+// Dials is how many connections were asked for.
+func (r *Relay) Dials() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.dials
+}
+
+// Subs is how many subscriptions are open.
+func (r *Relay) Subs() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.subs)
+}
 
 // HoldEOSE makes the relay leave subscriptions unconfirmed until released.
 func (r *Relay) HoldEOSE(hold bool) {
@@ -75,15 +104,27 @@ func (r *Relay) HoldEOSE(hold bool) {
 }
 
 func (r *Relay) serve(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	r.dials++
+	down := r.down
+	r.mu.Unlock()
+	if down {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+		return
+	}
 	ws, err := websocket.Accept(w, req, nil)
 	if err != nil {
 		return
 	}
 	defer ws.CloseNow()
 	c := &conn{ws: ws}
+	r.mu.Lock()
+	r.conns[c] = struct{}{}
+	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
+		delete(r.conns, c)
 		for s := range r.subs {
 			if s.conn == c {
 				delete(r.subs, s)
