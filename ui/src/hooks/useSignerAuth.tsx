@@ -29,7 +29,7 @@ import {
 // mismatch threw "useNostrAuth must be used within an AuthProvider".
 import { useNostrAuth } from '@cloistr/auth';
 import { useQueryClient } from '@tanstack/react-query';
-import { KEEPALIVE_INTERVAL_MS } from '@cloistr/ui';
+import { clearSharedSession, KEEPALIVE_INTERVAL_MS } from '@cloistr/ui';
 import apiClient from '../api/client';
 import { runRefreshTick } from '../lib/sessionRefresh';
 import { unlockShareStorage, lockShareStorage } from '../lib/frostStorage';
@@ -59,8 +59,10 @@ export interface SignerAuthContextValue extends SignerAuthState {
   logout: () => Promise<void>;
   /** Sign out of every session of the account and clear local state */
   logoutEverywhere: (disconnectApps?: boolean) => Promise<void>;
-  /** Clear local state only, once the account itself is deleted */
-  forgetSignIn: () => void;
+  /** The account is deleted: sign out here and in every open page, and say so */
+  accountDeleted: () => void;
+  /** True after that, until somebody signs in */
+  farewell: boolean;
   /** Whether user is authenticated with signer backend */
   isAuthenticated: boolean;
   /** Clear error state */
@@ -260,6 +262,13 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
     lockShareStorage();
     clearAuthState();
   }, [clearAuthState]);
+  const [farewell, setFarewell] = useState(false);
+  const accountDeleted = useCallback(() => {
+    // The other apps' open pages watch these cookies and sign out with them.
+    clearSharedSession();
+    forgetSignIn();
+    setFarewell(true);
+  }, [forgetSignIn]);
   // A sign-out that did not happen must not look as if it had: the page stays,
   // and says so.
   const logout = useCallback(async () => {
@@ -282,6 +291,7 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
   }, []);
 
   const showLoginModal = useCallback(() => {
+    setFarewell(false);
     setLoginModalOpen(true);
   }, []);
 
@@ -438,7 +448,8 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
     register,
     logout,
     logoutEverywhere,
-    forgetSignIn,
+    accountDeleted,
+    farewell,
     isAuthenticated: (!!token || sessionMode) && !!user,
     clearError,
     showLoginModal,
@@ -457,7 +468,8 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
     register,
     logout,
     logoutEverywhere,
-    forgetSignIn,
+    accountDeleted,
+    farewell,
     clearError,
     showLoginModal,
     hideLoginModal,

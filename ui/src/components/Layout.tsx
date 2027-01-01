@@ -24,7 +24,7 @@ const NAV_LINKS = [
  */
 export function Layout() {
   const location = useLocation();
-  const { isAuthenticated, user, logout, showLoginModal, hideLoginModal, loginModalOpen, loginWithSession } = useSignerAuth();
+  const { isAuthenticated, user, logout, showLoginModal, hideLoginModal, loginModalOpen, loginWithSession, farewell } = useSignerAuth();
 
   // FROST cosign listener - runs whenever the user is logged in and has
   // at least one FROST key with a locally stored share. Collects
@@ -104,6 +104,12 @@ export function Layout() {
           ) : (
             <div className="welcome-screen">
               <div className="welcome-content">
+                {farewell && (
+                  <div role="status" style={{ marginBottom: '24px' }}>
+                    <strong>Your account has been deleted.</strong>
+                    <p>Your sign-in, the keys kept here and every app connection are gone.</p>
+                  </div>
+                )}
                 <h1>Welcome to Cloistr Signer</h1>
                 <p>
                   Secure remote signing for Nostr. Manage your keys, authorize apps,

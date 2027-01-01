@@ -378,6 +378,7 @@ type selfDeleteRequest struct {
 // password (counted toward lockout), the MFA code when MFA is enabled, and a
 // typed confirmation equal to the username.
 func (h *Handler) handleSelfDelete(w http.ResponseWriter, r *http.Request, claims *auth.JWTClaims) {
+	started := time.Now()
 	ctx, cancel := boundAccountDelete(w, r)
 	defer cancel()
 	var req selfDeleteRequest
@@ -396,6 +397,7 @@ func (h *Handler) handleSelfDelete(w http.ResponseWriter, r *http.Request, claim
 		h.deleteFailed(w, err, "Your account was not deleted, but you were signed out. Sign in and try again.")
 		return
 	}
+	h.clearBrowserCookies(w, r, claims, started)
 	h.jsonResponse(w, http.StatusOK, map[string]interface{}{"deleted": true, "retained": res.Retained})
 }
 

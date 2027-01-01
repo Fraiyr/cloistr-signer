@@ -33,7 +33,7 @@ func (h *Handler) reauthenticate(w http.ResponseWriter, r *http.Request, userID,
 	}
 	if !auth.VerifyPassword(password, user.PasswordHash) {
 		attempt.Fail(r.Context(), user, "password")
-		h.errorResponse(w, http.StatusUnauthorized, "invalid credentials")
+		h.errorResponse(w, http.StatusUnauthorized, "That password is not right.")
 		return nil, false
 	}
 	if user.MFAEnabled {

@@ -6,7 +6,7 @@ import { APPS_AFTER_UPDATE, everywhereFailed } from '../lib/connectedApps';
 import type { PasskeyRegistrationFinishRequest, LightningKey } from '../types/api';
 
 export function SettingsPage() {
-  const { user, logout, logoutEverywhere, forgetSignIn } = useSignerAuth();
+  const { user, logout, logoutEverywhere, accountDeleted } = useSignerAuth();
   const [failure, setFailure] = useState('');
   const [disconnectApps, setDisconnectApps] = useState(false);
 
@@ -118,7 +118,7 @@ export function SettingsPage() {
         <ExportKeyCard username={user?.username ?? ''} mfaEnabled={!!user?.mfa_enabled} />
 
         {/* Delete account */}
-        <DeleteAccountCard username={user?.username ?? ''} mfaEnabled={!!user?.mfa_enabled} onDeleted={forgetSignIn} />
+        <DeleteAccountCard username={user?.username ?? ''} mfaEnabled={!!user?.mfa_enabled} onDeleted={accountDeleted} />
       </div>
     </div>
   );
