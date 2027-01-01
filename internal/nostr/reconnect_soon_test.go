@@ -72,6 +72,44 @@ func TestReconnect_AReplyInTheGapDoesNotDeafenTheKey(t *testing.T) {
 	}
 }
 
+// A relay that ends subscriptions but not connections is not left with one more
+// open connection at every try.
+func TestReconnect_ClosesTheConnectionItGivesUp(t *testing.T) {
+	r := testrelay.New(t)
+	subscribeTestKey(t, make(chan string, 1), r.URL())
+	within(t, 5*time.Second, "first subscription", func() bool { return r.Subs() == 1 })
+	before := r.Dials()
+	r.Refuse("error: shutting down idle subscription")
+	within(t, 15*time.Second, "two more tries", func() bool { return r.Dials() >= before+2 })
+	within(t, 2*time.Second, "at most one open connection", func() bool { return r.Conns() <= 1 })
+	r.Refuse("")
+	within(t, 20*time.Second, "listening again", func() bool { return r.Subs() == 1 })
+	if n := r.Conns(); n != 1 {
+		t.Errorf("%d connections are open, want the one in use", n)
+	}
+}
+
+// A reply that is on its way over a connection given up at that moment is sent
+// again over a new one.
+func TestReconnect_AReplyOutlivesTheGivenUpConnection(t *testing.T) {
+	r := testrelay.New(t)
+	sk := nostr.GeneratePrivateKey()
+	pk, _ := nostr.GetPublicKey(sk)
+	c := NewKeyRelayManager([]string{r.URL()}, nil).GetClient(t.Context(), pk, sk, nil)
+	c.WaitReady(t.Context())
+	c.mu.RLock()
+	relay := c.relays[r.URL()]
+	c.mu.RUnlock()
+	_ = relay.Close()
+	start := time.Now()
+	if err := c.PublishToRelay(t.Context(), r.URL(), signedAt(t, "reply", 0)); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 900*time.Millisecond {
+		t.Errorf("took %v, so it waited instead of dialling", d)
+	}
+}
+
 // A relay that stays away is asked ever more rarely.
 func TestReconnect_BacksOff(t *testing.T) {
 	// Not put back: the loop may still read it when the test ends.

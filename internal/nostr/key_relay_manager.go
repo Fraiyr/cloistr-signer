@@ -623,11 +623,17 @@ func (l *listening) end(url string) {
 func (c *KeyRelayClient) listen(ctx context.Context, l *listening, url string, relay *nostr.Relay, filters nostr.Filters, handler func(*nostr.Event, string), onConfirmed func()) {
 	defer l.end(url)
 	c.subscribeToRelayWithAuth(ctx, url, relay, filters, handler, onConfirmed)
+	if ctx.Err() != nil {
+		return
+	}
 	c.mu.Lock()
-	if c.relays[url] == relay && ctx.Err() == nil {
+	if c.relays[url] == relay {
 		delete(c.relays, url) // a newer connection, opened for a reply, stays
 	}
 	c.mu.Unlock()
+	// The relay may have ended only the subscription. The next try opens a
+	// connection of its own, and the relay counts those that stay open.
+	_ = relay.Close()
 }
 
 // reconnectEvery is how often a key looks for missing relays unprompted.

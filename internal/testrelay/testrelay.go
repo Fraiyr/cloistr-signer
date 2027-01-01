@@ -29,6 +29,7 @@ type Relay struct {
 	subs     map[*sub]struct{}
 	conns    map[*conn]struct{}
 	down     bool
+	refuse   string
 	dials    int
 }
 
@@ -71,6 +72,31 @@ func (r *Relay) Down(down bool) {
 			_ = c.ws.CloseNow()
 		}
 	}
+}
+
+// Refuse ends every subscription with a CLOSED that gives the reason, and answers
+// new ones the same way, until it is called with "". Connections stay open.
+func (r *Relay) Refuse(reason string) {
+	r.mu.Lock()
+	r.refuse = reason
+	var ended []*sub
+	if reason != "" {
+		for s := range r.subs {
+			ended = append(ended, s)
+			delete(r.subs, s)
+		}
+	}
+	r.mu.Unlock()
+	for _, s := range ended {
+		s.conn.send(&nostr.ClosedEnvelope{SubscriptionID: s.id, Reason: reason})
+	}
+}
+
+// Conns is how many connections are open.
+func (r *Relay) Conns() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.conns)
 }
 
 // Dials is how many connections were asked for.
@@ -158,6 +184,13 @@ func (r *Relay) serve(w http.ResponseWriter, req *http.Request) {
 
 func (r *Relay) open(s *sub) {
 	time.Sleep(r.SubDelay)
+	r.mu.Lock()
+	refuse := r.refuse
+	r.mu.Unlock()
+	if refuse != "" {
+		s.conn.send(&nostr.ClosedEnvelope{SubscriptionID: s.id, Reason: refuse})
+		return
+	}
 	for _, ev := range r.Stored {
 		s.conn.send(&nostr.EventEnvelope{SubscriptionID: &s.id, Event: *ev})
 	}
