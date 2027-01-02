@@ -39,6 +39,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip19"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/authguard"
 )
 
 // Handler manages HTTP API endpoints
@@ -603,7 +604,9 @@ func (h *Handler) handleReady(w http.ResponseWriter, r *http.Request) {
 	}
 	status := h.signer.GetStatus()
 	relays := status["connected_relays"].([]string)
-	if len(relays) == 0 {
+	// Once a relay was reached, one that goes away does not take the pod out: that
+	// would hit every pod at once, and sign-in and the pages do not need the relay.
+	if reached, _ := status["relays_reached"].(bool); len(relays) == 0 && !reached {
 		h.jsonResponse(w, http.StatusServiceUnavailable, HealthResponse{
 			Status:    "not ready - no relay connections",
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -1504,7 +1507,7 @@ func (h *Handler) handleSetPermission(w http.ResponseWriter, r *http.Request, ke
 
 	slog.Info("set permission",
 		"key", keyID,
-		"user", shorten.ID(req.UserPubkey),
+		"client", shorten.ID(req.UserPubkey),
 		"methods", req.Methods,
 	)
 
@@ -1546,7 +1549,7 @@ func (h *Handler) handleDeletePermission(w http.ResponseWriter, r *http.Request,
 	// The consent too: with it, a removed app would be let back in without asking.
 	// It goes first: if this fails, the app is still listed and can be tried again.
 	if err := h.storage.RevokeAppConsent(r.Context(), claims.UserID, pubkey); err != nil && !errors.Is(err, storage.ErrConsentNotFound) {
-		slog.Error("failed to revoke app consent", "key", keyID, "user", shorten.ID(pubkey), "error", err)
+		slog.Error("failed to revoke app consent", "key", keyID, "client", shorten.ID(pubkey), "error", err)
 		h.errorResponse(w, http.StatusInternalServerError, "failed to delete permission")
 		return
 	}
@@ -1554,7 +1557,7 @@ func (h *Handler) handleDeletePermission(w http.ResponseWriter, r *http.Request,
 		h.errorResponse(w, http.StatusInternalServerError, "failed to delete permission")
 		return
 	}
-	slog.Info("deleted permission", "key", keyID, "user", shorten.ID(pubkey))
+	slog.Info("deleted permission", "key", keyID, "client", shorten.ID(pubkey))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1687,7 +1690,7 @@ func (h *Handler) handleUpdatePermissionName(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	slog.Info("updated permission name", "key", keyID, "user", shorten.ID(pubkey))
+	slog.Info("updated permission name", "key", keyID, "client", shorten.ID(pubkey))
 	h.jsonResponse(w, http.StatusOK, map[string]string{"status": "updated"})
 }
 
@@ -1787,7 +1790,7 @@ func (h *Handler) requireRequestOwner(w http.ResponseWriter, r *http.Request, ke
 
 	if key.OwnerID != claims.UserID {
 		slog.Warn("rejected pending-request access for non-owner",
-			"user", claims.UserID,
+			"user_id", claims.UserID,
 			"key", shorten.ID(keyPubkey),
 		)
 		h.errorResponse(w, http.StatusNotFound, notFoundMsg)
@@ -2429,9 +2432,14 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// A valid TOTP code, or a backup code (consumed on use).
-		mfaOK := guard.CheckMFA(r.Context(), user, req.MFACode)
+		mfaErr := guard.CheckMFA(r.Context(), user, req.MFACode)
 		lt.Step("mfa")
-		if !mfaOK {
+		if mfaErr != nil && !authguard.CodeCounts(mfaErr) {
+			lt.Fail("mfa_not_counted")
+			h.codeNotCounted(w, mfaErr)
+			return
+		}
+		if mfaErr != nil {
 			lt.Fail("mfa")
 			attempt.Fail(r.Context(), user, "mfa")
 			h.errorResponse(w, http.StatusUnauthorized, "invalid MFA code")
@@ -2507,6 +2515,7 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		UserID:     user.ID,
 		Token:      token[:16], // Store prefix for revocation check
 		VaultToken: "",         // Filled by populateVaultTokenAsync
+		OpensKey:   true,
 		UserAgent:  r.UserAgent(),
 		ExpiresAt:  expiresAt,
 		CreatedAt:  time.Now(),
@@ -2527,9 +2536,11 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 	if h.vaultClient != nil && h.config.Vault.Enabled {
 		go func(userID, username, password string) {
 			h.populateVaultTokenAsync(sessionID, userID, username, password)
-			// Vault-wrapped keys are loaded at the end of the call above.
+			// Vault-wrapped keys are loaded at the end of the call above. The other
+			// replicas are told before the sealing, which takes seconds.
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
+			h.publishLoadedKeys(ctx)
 			h.sealSessionKeys(ctx, userID, sessionID, stay)
 			h.relockIfSignedOut(ctx, userID)
 		}(user.ID, user.Username, req.Password)
@@ -2564,7 +2575,10 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 				slog.Info("migrated legacy server-held keys at login", "user_id", userID, "count", n)
 			}
 		})
-		step(func(ctx context.Context) { h.loadUserPassphraseKeys(ctx, userID, passphrase) })
+		step(func(ctx context.Context) {
+			h.loadUserPassphraseKeys(ctx, userID, passphrase)
+			h.publishLoadedKeys(ctx)
+		})
 		step(func(ctx context.Context) {
 			h.sealSessionKeys(ctx, userID, sessionID, stay)
 			h.relockIfSignedOut(ctx, userID)
@@ -3159,6 +3173,7 @@ func (h *Handler) handleUserChangePassword(w http.ResponseWriter, r *http.Reques
 			defer cancel()
 			h.loadUserPassphraseKeys(ctx, userID, passphrase)
 			h.loadUserVaultKeys(ctx, userID, vaultToken)
+			h.publishLoadedKeys(ctx)
 			h.sealSessionKeys(ctx, userID, sessionID, stay)
 			h.relockIfSignedOut(ctx, userID)
 			h.publishLoadedKeys(ctx)
@@ -3395,7 +3410,10 @@ func (h *Handler) handleMFAVerify(w http.ResponseWriter, r *http.Request) {
 	defer attempt.End(r.Context())
 
 	// Validate the code
-	if !auth.ValidateMFACode(user.MFASecret, req.Code) {
+	if err := h.authGuard().CheckTOTP(r.Context(), user, req.Code); err != nil && !authguard.CodeCounts(err) {
+		h.codeNotCounted(w, err)
+		return
+	} else if err != nil {
 		attempt.Wrong()
 		h.errorResponse(w, http.StatusUnauthorized, "invalid MFA code")
 		return
@@ -3450,7 +3468,10 @@ func (h *Handler) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 	defer attempt.End(r.Context())
 
 	// Require current MFA code to disable
-	if !auth.ValidateMFACode(user.MFASecret, req.Code) {
+	if err := h.authGuard().CheckTOTP(r.Context(), user, req.Code); err != nil && !authguard.CodeCounts(err) {
+		h.codeNotCounted(w, err)
+		return
+	} else if err != nil {
 		attempt.Wrong()
 		h.errorResponse(w, http.StatusUnauthorized, "invalid MFA code")
 		return
@@ -4911,7 +4932,7 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 	slog.Info("nostrconnect established",
 		"client", shorten.ID(clientPubkey),
 		"key", req.KeyID,
-		"relay", relay,
+		"relay_host", relay,
 	)
 
 	h.jsonResponse(w, http.StatusOK, NostrConnectResponse{
@@ -5022,7 +5043,7 @@ func (h *Handler) keyHereOrAnswered(w http.ResponseWriter, r *http.Request, clai
 		}
 	}
 	slog.Warn("nostrconnect refused: key not unlocked on this replica",
-		"client", shorten.ID(clientPubkey), "key", key.ID, "user", claims.UserID)
+		"client", shorten.ID(clientPubkey), "key", key.ID, "user_id", claims.UserID)
 	h.errorResponseCode(w, http.StatusConflict, "key_locked",
 		"Your signing key is locked on this server. Sign in with your password to unlock it.")
 	return false
@@ -5238,7 +5259,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		// require explicit approval for new app connections. Ask the client to
 		// show a consent prompt, then re-POST with consent=true.
 		slog.Info("nostrconnect consent required (key requires approval)",
-			"client", shorten.ID(clientPubkey), "user", claims.UserID)
+			"client", shorten.ID(clientPubkey), "user_id", claims.UserID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			ConsentRequired: true,
 			AppID:           clientPubkey,

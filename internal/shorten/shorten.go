@@ -2,6 +2,8 @@
 // slicing them.
 package shorten
 
+import "strings"
+
 // ID returns the first 16 bytes of s followed by "...", or s when it is no longer
 // than that.
 func ID(s string) string {
@@ -25,4 +27,20 @@ func To(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+// Reason returns the machine-readable prefix of a reason that another server or
+// signer gave ("blocked" of "blocked: no posts by alice"), and "other" when there
+// is none. The rest is free text and may name a person, so it is not for logs.
+func Reason(s string) string {
+	prefix, _, found := strings.Cut(s, ":")
+	if !found || prefix == "" || len(prefix) > 32 {
+		return "other"
+	}
+	for _, r := range prefix {
+		if (r < 'a' || r > 'z') && r != '-' {
+			return "other"
+		}
+	}
+	return prefix
 }

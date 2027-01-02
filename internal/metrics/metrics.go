@@ -51,7 +51,7 @@ var (
 	ActiveRelayConnections = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Name: "coldforge_signer_relay_connections_active",
-			Help: "Number of active relay connections",
+			Help: "Number of relays the shared client is connected to right now (signing keys have connections of their own)",
 		},
 	)
 

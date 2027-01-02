@@ -343,6 +343,10 @@ type UserSession struct {
 	// VaultTokenDeadAt is set once Vault refuses the token after its lease
 	// ended, so later refresh passes skip it.
 	VaultTokenDeadAt *time.Time `json:"vault_token_dead_at,omitempty"`
+	// OpensKey: a password sign-in, which opens the account's keys on the replica that
+	// took it. A passkey or a wallet opens none. Kept in the session cache only: the
+	// database has no column for it, and only replicas that share the cache need it.
+	OpensKey bool `json:"-"`
 }
 
 // SessionSeal is a sealed copy of a decrypted user key, kept so any replica can
@@ -652,6 +656,9 @@ type Storage interface {
 	// could overwrite a lockout written concurrently). Returns false when the
 	// code is not stored, e.g. a concurrent request already consumed it.
 	ConsumeBackupCode(ctx context.Context, userID, hashedCode string) (bool, error)
+	// UseMFAStep records that a TOTP code of this time step was accepted, touching no
+	// other column. False when one of this step or a later one was accepted before.
+	UseMFAStep(ctx context.Context, userID string, step int64) (bool, error)
 	ResetFailedLogins(ctx context.Context, userID string) error
 	LockUser(ctx context.Context, userID string, until time.Time) error
 	UnlockUser(ctx context.Context, userID string) error
@@ -837,7 +844,7 @@ func New(cfg config.StorageConfig) (Storage, error) {
 		if path == "" {
 			path = "cloistr-signer.db"
 		}
-		slog.Info("using SQLite storage", "path", path)
+		slog.Info("using SQLite storage", "file", path)
 		return NewSQLiteStorage(path)
 	default:
 		return nil, fmt.Errorf("unknown storage type: %s", cfg.Type)
@@ -847,6 +854,7 @@ func New(cfg config.StorageConfig) (Storage, error) {
 // MemoryStorage is an in-memory implementation for development/testing
 type MemoryStorage struct {
 	mu                 sync.RWMutex
+	mfaSteps           map[string]int64 // user ID -> time step of the last accepted TOTP code
 	keys               map[string]*Key
 	keysByPubkey       map[string]*Key
 	keysByName         map[string]*Key
@@ -1795,6 +1803,22 @@ func (m *MemoryStorage) DeleteUser(ctx context.Context, id string) error {
 	m.dropSessionSealsLocked(func(sl *SessionSeal) bool { return sl.UserID == id })
 
 	return nil
+}
+
+func (m *MemoryStorage) UseMFAStep(_ context.Context, userID string, step int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.users[userID]; !exists {
+		return false, ErrUserNotFound
+	}
+	if step <= m.mfaSteps[userID] {
+		return false, nil
+	}
+	if m.mfaSteps == nil {
+		m.mfaSteps = make(map[string]int64)
+	}
+	m.mfaSteps[userID] = step
+	return true, nil
 }
 
 func (m *MemoryStorage) ConsumeBackupCode(ctx context.Context, userID, hashedCode string) (bool, error) {

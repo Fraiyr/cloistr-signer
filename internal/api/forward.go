@@ -400,27 +400,45 @@ func (f *forwarder) evictAt(ctx context.Context, addr string, pks []string) {
 	if err != nil {
 		return
 	}
+	// An answer got lost once in production and the account deletion waited ten
+	// seconds for it. Evicting twice is harmless, so: a short wait, and once more.
+	for attempt := range 2 {
+		if err = f.sendEvict(ctx, addr, plain); err == nil {
+			return
+		}
+		slog.Warn("remote key eviction failed", "addr", addr, "keys", len(pks), "attempt", attempt+1, "error", err)
+	}
+}
+
+// evictTimeout is for one try; a replica evicts in milliseconds.
+const evictTimeout = 2 * time.Second
+
+func (f *forwarder) sendEvict(ctx context.Context, addr string, plain []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, evictTimeout)
+	defer cancel()
 	nonce := make([]byte, f.aead.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
-		return
+		return err
 	}
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	sealed := f.aead.Seal(nil, nonce, plain, []byte("evict|"+ts))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+evictPath, bytes.NewReader(sealed))
 	if err != nil {
-		return
+		return err
 	}
+	req.Close = true // not over a connection that may have died unnoticed
 	req.Header.Set(hdrFwdTs, ts)
 	req.Header.Set(hdrFwdNonce, hex.EncodeToString(nonce))
 	resp, err := f.client.Do(req)
 	if err != nil {
-		slog.Warn("remote key eviction failed", "addr", addr, "keys", len(pks), "error", err)
-		return
+		return err
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusNoContent {
-		slog.Warn("remote key eviction refused", "addr", addr, "status", resp.StatusCode)
+		return fmt.Errorf("status %d", resp.StatusCode)
 	}
+	return nil
 }
 
 func (f *forwarder) receiveEvict(w http.ResponseWriter, r *http.Request) {

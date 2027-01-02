@@ -1,6 +1,9 @@
 package shorten
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestShorten(t *testing.T) {
 	for _, c := range []struct{ got, want string }{
@@ -10,6 +13,24 @@ func TestShorten(t *testing.T) {
 	} {
 		if c.got != c.want {
 			t.Errorf("got %q, want %q", c.got, c.want)
+		}
+	}
+}
+
+func TestReason(t *testing.T) {
+	for in, want := range map[string]string{
+		"auth-required: sign in first":    "auth-required",
+		"blocked: no posts by alice":      "blocked",
+		"restricted:":                     "restricted",
+		"alice is not welcome here":       "other",
+		"Alice Example: not welcome":      "other",
+		"alice@example.com: not welcome":  "other",
+		"":                                "other",
+		": no prefix":                     "other",
+		strings.Repeat("a", 33) + ": long": "other",
+	} {
+		if got := Reason(in); got != want {
+			t.Errorf("Reason(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

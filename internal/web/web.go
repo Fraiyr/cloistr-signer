@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"context"
 	"embed"
 	"encoding/json"
@@ -1026,9 +1027,19 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		mfaOK := guard.CheckMFA(r.Context(), user, req.MFACode)
+		mfaErr := guard.CheckMFA(r.Context(), user, req.MFACode)
 		lt.Step("mfa")
-		if !mfaOK {
+		if errors.Is(mfaErr, authguard.ErrCodeUsed) {
+			lt.Fail("mfa_used")
+			h.jsonError(w, http.StatusUnauthorized, authguard.CodeUsedMessage)
+			return
+		}
+		if errors.Is(mfaErr, authguard.ErrCodeUnchecked) {
+			lt.Fail("mfa_unchecked")
+			h.jsonError(w, http.StatusServiceUnavailable, authguard.CodeUncheckedMessage)
+			return
+		}
+		if mfaErr != nil {
 			lt.Fail("mfa")
 			attempt.Fail(r.Context(), user, "mfa")
 			h.jsonError(w, http.StatusUnauthorized, "Invalid MFA code")
@@ -1452,7 +1463,7 @@ func (h *Handler) fetchNIP11(relayURL string) *NIP11Info {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		slog.Debug("NIP-11 fetch failed", "url", relayURL, "error", err)
+		slog.Debug("NIP-11 fetch failed", "relay_host", relayURL, "error", err)
 		return nil
 	}
 	defer resp.Body.Close()

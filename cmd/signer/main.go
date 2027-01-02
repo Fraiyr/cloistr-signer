@@ -44,7 +44,7 @@ import (
 func main() {
 	// Setup structured logging
 	// Every line goes through the mask; LOG_LEVEL sets the level, info by default.
-	logsafe.Install(os.Stdout, logsafe.Level())
+	logsafe.Install(os.Stdout, os.Getenv("LOG_LEVEL"))
 
 	slog.Info("starting coldforge-signer")
 
@@ -125,7 +125,7 @@ func main() {
 		os.Setenv("HTTP_PROXY", cfg.Tor.SOCKS5URL)
 		os.Setenv("HTTPS_PROXY", cfg.Tor.SOCKS5URL)
 		os.Setenv("ALL_PROXY", cfg.Tor.SOCKS5URL)
-		slog.Info("Tor egress enabled - all outbound relay traffic routes through SOCKS5", "url", cfg.Tor.SOCKS5URL)
+		slog.Info("Tor egress enabled - all outbound relay traffic routes through SOCKS5", "relay_host", cfg.Tor.SOCKS5URL)
 	}
 
 	// Initialize relay client
@@ -300,7 +300,7 @@ func main() {
 	metricsServer := metrics.Setup(mux, cfg.Server.MetricsAddress)
 	if metricsServer != nil {
 		go func() {
-			slog.Info("metrics listener enabled", "address", metricsServer.Addr)
+			slog.Info("metrics listener enabled", "listen", metricsServer.Addr)
 			if err := metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				slog.Error("metrics listener error", "error", err)
 			}
@@ -506,7 +506,7 @@ func main() {
 
 	// Start HTTP server in goroutine
 	go func() {
-		slog.Info("starting HTTP server", "address", cfg.Server.Address)
+		slog.Info("starting HTTP server", "listen", cfg.Server.Address)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("HTTP server error", "error", err)
 			os.Exit(1)
@@ -771,9 +771,9 @@ func newVaultClient(cfg config.VaultConfig) (*vault.Client, error) {
 		return nil, err
 	}
 	if err := c.HealthCheck(context.Background()); err != nil {
-		slog.Warn("vault does not answer yet; going on with the client", "address", cfg.Address, "error", err)
+		slog.Warn("vault does not answer yet; going on with the client", "vault", cfg.Address, "error", err)
 	} else {
-		slog.Info("vault client initialized", "address", cfg.Address)
+		slog.Info("vault client initialized", "vault", cfg.Address)
 	}
 	return c, nil
 }
@@ -794,7 +794,7 @@ func configureStaySignedIn(h *api.Handler, cfg *config.Config, vaultClient *vaul
 		h.SetSealRotator(vaultClient)
 		slog.Info("stay signed in: vault sealer", "transit_key", v.Key())
 	} else if k, ok := s.(*seal.Keyfile); ok {
-		slog.Info("stay signed in: keyfile sealer", "path", ss.Keyfile, "fingerprint", k.Fingerprint())
+		slog.Info("stay signed in: keyfile sealer", "keyfile", ss.Keyfile, "fingerprint", k.Fingerprint())
 		if cfg.SealKeyfileBesideDB() {
 			slog.Warn("stay signed in: SESSION_SEAL_KEYFILE is on the database's volume; a snapshot of it can open every seal. Move the key file to its own volume or secret.",
 				"keyfile", ss.Keyfile, "database", cfg.Storage.DSN)

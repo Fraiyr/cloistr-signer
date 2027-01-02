@@ -42,9 +42,43 @@ func TestHandleEvent_LogsOnlyTheCommandName(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h.handleEvent(&nostr.Event{Kind: KindEncryptedDM, PubKey: adminPK, Content: content, Tags: nostr.Tags{{"p", signerPK}}})
+		ev := &nostr.Event{Kind: KindEncryptedDM, PubKey: adminPK, Content: content, Tags: nostr.Tags{{"p", signerPK}}}
+		ev.ID = ev.GetID()
+		h.handleEvent(ev)
 		if got := log.String(); !strings.Contains(got, want) || strings.Contains(got, "typed-secret") {
 			t.Errorf("%q logged %q, want %s and nothing typed", message, got, want)
 		}
+	}
+}
+
+// A message that arrives again, from another relay or after a lost connection,
+// does not run its command again.
+func TestHandleEvent_RunsACommandOnce(t *testing.T) {
+	adminSK, signerSK := nostr.GeneratePrivateKey(), nostr.GeneratePrivateKey()
+	adminPK, _ := nostr.GetPublicKey(adminSK)
+	signerPK, _ := nostr.GetPublicKey(signerSK)
+	shared, err := nip04.ComputeSharedSecret(signerPK, adminSK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := nip04.Encrypt("status", shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.Auth.AdminPubkeys = []string{adminPK}
+	h := New(cfg, storage.NewMemoryStorage(), relay.NewClient(nil), nil, newMockKeyCreator(), newMockRequestHandler())
+	h.SetSignerKey(signerPK, signerSK)
+	var log bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(old)
+
+	ev := &nostr.Event{Kind: KindEncryptedDM, PubKey: adminPK, Content: content, Tags: nostr.Tags{{"p", signerPK}}}
+	ev.ID = ev.GetID()
+	h.handleEvent(ev)
+	h.handleEvent(ev)
+	if n := strings.Count(log.String(), "command=status"); n != 1 {
+		t.Errorf("the command ran %d times, want once", n)
 	}
 }

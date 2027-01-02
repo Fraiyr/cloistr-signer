@@ -242,6 +242,8 @@ func (a *AuthConfig) IsAdminUserID(id string) bool {
 
 // AuthConfig holds authentication configuration
 type AuthConfig struct {
+	// AdminPubkeys may command the signer by direct message. Every replica runs each
+	// command, and a start repeats those of the last hour: set it with one replica only.
 	AdminPubkeys             []string `yaml:"admin_pubkeys"`
 	AdminUserIDs             []string `yaml:"admin_user_ids"`             // account IDs; authorization only, see IsAdminUserID
 	RequireApproval          bool     `yaml:"require_approval"`           // Require manual approval for unknown clients (default: false, opt-in for security)

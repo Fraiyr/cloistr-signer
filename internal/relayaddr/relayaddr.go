@@ -240,7 +240,7 @@ func HTTPClient() *http.Client {
 func RelayOptions(raw string) []nostr.RelayOption {
 	p := current.Load()
 	if p == nil || p.IsConfigured(raw) {
-		return nil
+		return []nostr.RelayOption{notices(raw)}
 	}
-	return []nostr.RelayOption{nostr.WithHTTPClient(HTTPClient())}
+	return []nostr.RelayOption{notices(raw), nostr.WithHTTPClient(HTTPClient())}
 }

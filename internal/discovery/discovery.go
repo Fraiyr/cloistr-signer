@@ -98,7 +98,7 @@ func NewClient(cfg Config) *Client {
 	}
 
 	slog.Info("discovery client initialized",
-		"url", cfg.URL,
+		"relay_host", cfg.URL,
 		"timeout", cfg.Timeout,
 		"max_relays", cfg.MaxRelays,
 	)
@@ -300,7 +300,7 @@ func (c *Client) GetRelayMetadata(ctx context.Context, relayURL string) *RelayMe
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		slog.Debug("relay metadata query failed", "url", relayURL, "error", err)
+		slog.Debug("relay metadata query failed", "relay_host", relayURL, "error", err)
 		return nil
 	}
 	defer resp.Body.Close()
@@ -358,7 +358,7 @@ func (c *Client) GetNIP46Score(ctx context.Context, relayURL string) *NIP46Score
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		slog.Debug("NIP-46 score query failed", "url", relayURL, "error", err)
+		slog.Debug("NIP-46 score query failed", "relay_host", relayURL, "error", err)
 		return nil
 	}
 	defer resp.Body.Close()
@@ -366,7 +366,7 @@ func (c *Client) GetNIP46Score(ctx context.Context, relayURL string) *NIP46Score
 	// Even 404 returns a valid score response with recommendation "unknown"
 	var scoreResp NIP46Score
 	if err := json.NewDecoder(resp.Body).Decode(&scoreResp); err != nil {
-		slog.Debug("failed to decode NIP-46 score response", "url", relayURL, "error", err)
+		slog.Debug("failed to decode NIP-46 score response", "relay_host", relayURL, "error", err)
 		return nil
 	}
 

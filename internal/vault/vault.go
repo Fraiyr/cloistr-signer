@@ -14,11 +14,14 @@ import (
 	"net/http/httptrace"
 	"net/textproto"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
 
 // Client is a HashiCorp Vault client for key storage
@@ -118,7 +121,7 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	if err == nil || !isTimeout(err) {
 		return resp, err
 	}
-	slog.Warn("vault request timed out, retrying once", "method", req.Method, "path", req.URL.Path)
+	slog.Warn("vault request timed out, retrying once", "method", req.Method, "vault_path", req.URL.Path)
 	retry := req.Clone(req.Context())
 	if req.GetBody != nil {
 		if body, berr := req.GetBody(); berr == nil {
@@ -210,7 +213,7 @@ func (t *phaseTimings) log(req *http.Request, reqErr error) {
 	total := time.Since(t.start)
 	slog.Info("vault httptrace",
 		"method", req.Method,
-		"path", req.URL.Path,
+		"vault_path", req.URL.Path,
 		"remote", t.remoteAddr,
 		"conn_reused", t.connReused,
 		"conn_was_idle", t.connWasIdle,
@@ -279,8 +282,7 @@ func (c *Client) StoreKey(ctx context.Context, keyID string, data map[string]int
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return answerError("vault error", resp)
 	}
 
 	return nil
@@ -313,8 +315,7 @@ func (c *Client) GetKey(ctx context.Context, keyID string) (map[string]interface
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return nil, fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return nil, answerError("vault error", resp)
 	}
 
 	var result struct {
@@ -353,8 +354,7 @@ func (c *Client) DeleteKey(ctx context.Context, keyID string) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return answerError("vault error", resp)
 	}
 
 	return nil
@@ -387,8 +387,7 @@ func (c *Client) ListKeys(ctx context.Context) ([]string, error) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return nil, fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return nil, answerError("vault error", resp)
 	}
 
 	var result struct {
@@ -464,8 +463,7 @@ func (c *Client) TransitEncrypt(ctx context.Context, keyName, plaintext string) 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return "", fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return "", answerError("vault error", resp)
 	}
 
 	var result struct {
@@ -514,8 +512,7 @@ func (c *Client) TransitDecrypt(ctx context.Context, keyName, ciphertext string)
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return "", fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return "", answerError("vault error", resp)
 	}
 
 	var result struct {
@@ -538,6 +535,37 @@ const maxVaultErrorBody = 4096
 // maxVaultErrorDrain bounds how much of an error body beyond the kept part is
 // read and discarded so the connection stays reusable.
 const maxVaultErrorDrain = 64 << 10
+
+// answerError is the error for a response that is not a success: what was asked,
+// the status, and the first line of the error. Callers match on "status NNN".
+func answerError(what string, resp *http.Response) error {
+	return fmt.Errorf("%s (status %d): %s", what, resp.StatusCode, firstErrorLine(readVaultErrorBody(resp.Body)))
+}
+
+// quoted matches from the first quotation mark to the last one, or to the end when
+// it is not closed. An apostrophe inside a word is not a quotation mark.
+var quoted = regexp.MustCompile("[\"`].*[\"`]|[\"`].*|(^|\\W)'.*'|(^|\\W)'.*")
+
+// firstErrorLine returns the first line of a Vault answer that says something,
+// without quoted values (Vault quotes paths and names), at most 200 bytes.
+func firstErrorLine(body []byte) string {
+	var answer struct {
+		Errors []string `json:"errors"`
+	}
+	if json.Unmarshal(body, &answer) != nil {
+		return "no error text"
+	}
+	for _, e := range answer.Errors {
+		for line := range strings.Lines(e) {
+			line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "* "))
+			if line == "" || strings.HasSuffix(line, "occurred:") { // "1 error occurred:"
+				continue
+			}
+			return shorten.To(quoted.ReplaceAllString(line, "$1$2[...]"), 200)
+		}
+	}
+	return "no error text"
+}
 
 // readVaultErrorBody reads at most maxVaultErrorBody bytes of an error body.
 func readVaultErrorBody(body io.Reader) []byte {
@@ -578,8 +606,7 @@ func (c *Client) TransitDecryptBytesWithToken(ctx context.Context, token, keyNam
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return nil, fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return nil, answerError("vault error", resp)
 	}
 
 	raw, err := io.ReadAll(resp.Body)
@@ -632,8 +659,7 @@ func (c *Client) TransitDecryptWithToken(ctx context.Context, token, keyName, ci
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return "", fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return "", answerError("vault error", resp)
 	}
 
 	var result struct {
@@ -682,8 +708,7 @@ func (c *Client) TransitEncryptWithToken(ctx context.Context, token, keyName, pl
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return "", fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return "", answerError("vault error", resp)
 	}
 
 	var result struct {
@@ -729,8 +754,7 @@ func (c *Client) TransitRotateKey(ctx context.Context, keyName string) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return answerError("vault error", resp)
 	}
 
 	return nil
@@ -782,8 +806,7 @@ func (c *Client) TransitRewrapWithToken(ctx context.Context, token, keyName, cip
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return "", fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return "", answerError("vault error", resp)
 	}
 
 	var result struct {
@@ -828,8 +851,7 @@ func (c *Client) CreateTransitKey(ctx context.Context, keyName string) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return answerError("vault error", resp)
 	}
 
 	return nil
@@ -889,8 +911,7 @@ func (c *Client) CreateUserpassAccount(ctx context.Context, username, password s
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return answerError("vault error", resp)
 	}
 
 	return nil
@@ -932,8 +953,7 @@ func (c *Client) EnsureUserpassTokenLife(ctx context.Context, username string) (
 		return false, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return false, fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return false, answerError("vault error", resp)
 	}
 
 	var read struct {
@@ -990,8 +1010,7 @@ func (c *Client) EnsureUserpassTokenLife(ctx context.Context, username string) (
 	defer wresp.Body.Close()
 
 	if wresp.StatusCode != http.StatusOK && wresp.StatusCode != http.StatusNoContent {
-		bodyBytes := readVaultErrorBody(wresp.Body)
-		return false, fmt.Errorf("vault error (status %d): %s", wresp.StatusCode, string(bodyBytes))
+		return false, answerError("vault error", wresp)
 	}
 
 	return true, nil
@@ -1025,8 +1044,7 @@ func (c *Client) UpdateUserpassPassword(ctx context.Context, username, password 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return answerError("vault error", resp)
 	}
 
 	return nil
@@ -1059,8 +1077,7 @@ func (c *Client) AuthenticateUserpass(ctx context.Context, username, password st
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return nil, fmt.Errorf("authentication failed (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return nil, answerError("authentication failed", resp)
 	}
 
 	var result struct {
@@ -1124,8 +1141,7 @@ func (c *Client) RevokeToken(ctx context.Context, token string) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return answerError("vault error", resp)
 	}
 
 	return nil
@@ -1159,8 +1175,7 @@ func (c *Client) CreatePolicy(ctx context.Context, name, policy string) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return answerError("vault error", resp)
 	}
 
 	return nil
@@ -1246,11 +1261,10 @@ func (c *Client) RenewSelf(ctx context.Context) (int, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
 		if resp.StatusCode == http.StatusForbidden {
-			return 0, fmt.Errorf("%w (status %d): %s", ErrTokenInvalid, resp.StatusCode, string(bodyBytes))
+			return 0, fmt.Errorf("%w: %w", ErrTokenInvalid, answerError("vault error", resp))
 		}
-		return 0, fmt.Errorf("vault renew error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return 0, answerError("vault renew error", resp)
 	}
 
 	var result struct {
@@ -1290,8 +1304,7 @@ func (c *Client) RenewToken(ctx context.Context, token string) (int, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return 0, fmt.Errorf("vault renew error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return 0, answerError("vault renew error", resp)
 	}
 
 	var result struct {
@@ -1329,8 +1342,7 @@ func (c *Client) deleteAt(ctx context.Context, op, path string) error {
 	case http.StatusOK, http.StatusNoContent, http.StatusNotFound:
 		return nil
 	default:
-		bodyBytes := readVaultErrorBody(resp.Body)
-		return fmt.Errorf("vault %s (status %d): %s", op, resp.StatusCode, string(bodyBytes))
+		return answerError("vault "+op, resp)
 	}
 }
 

@@ -33,7 +33,7 @@ func TestCheckMFA_BackupCodeDoesNotOverwriteConcurrentLockout(t *testing.T) {
 	_ = store.LockUser(ctx, "u1", time.Now().Add(time.Hour))
 
 	g := &Guard{Store: store, Auth: &auth.Config{MaxFailedAttempts: 5, LockoutDuration: time.Hour}, Cfg: &config.Config{}}
-	if !g.CheckMFA(ctx, stale, plain[0]) {
+	if g.CheckMFA(ctx, stale, plain[0]) != nil {
 		t.Fatal("valid backup code refused")
 	}
 	got, _ := store.GetUser(ctx, "u1")
@@ -44,7 +44,7 @@ func TestCheckMFA_BackupCodeDoesNotOverwriteConcurrentLockout(t *testing.T) {
 	// The same code from another stale copy is refused.
 	stale2 := *stale
 	stale2.BackupCodes = append([]string(nil), hashed...)
-	if g.CheckMFA(ctx, &stale2, plain[0]) {
+	if g.CheckMFA(ctx, &stale2, plain[0]) == nil {
 		t.Fatal("a consumed backup code was accepted again")
 	}
 }

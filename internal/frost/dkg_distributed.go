@@ -332,7 +332,7 @@ func (d *DistributedDKG) handleDKGCommit(senderPubkey string, payload json.RawMe
 		return
 	}
 	if state.Session.Participants[commit.Index-1] != senderPubkey {
-		slog.Warn("commitment index mismatch", "claimed", commit.Index, "sender", shorten.To(senderPubkey, 8))
+		slog.Warn("commitment index mismatch", "claimed", commit.Index, "from", shorten.To(senderPubkey, 8))
 		return
 	}
 
@@ -752,7 +752,7 @@ func (d *DistributedDKG) handleDKGAbort(senderPubkey string, payload json.RawMes
 	state.Session.Error = abort.Reason
 	d.mu.Unlock()
 
-	slog.Warn("DKG aborted", "session_id", abort.SessionID, "reason", abort.Reason)
+	slog.Warn("DKG aborted", "session_id", abort.SessionID, "reason", shorten.Reason(abort.Reason))
 
 	if d.onSessionFailed != nil {
 		d.onSessionFailed(abort.SessionID, abort.Reason)

@@ -157,7 +157,7 @@ func (d *relayDialer) dial(ctx context.Context, relayURL string) (*nostr.Relay, 
 			return relay, err
 		}
 		delay := backoff/2 + time.Duration(rand.Int64N(int64(backoff/2)+1))
-		slog.Debug("relay refused connection (429), retrying", "url", relayURL, "attempt", attempt+1, "delay_ms", delay.Milliseconds())
+		slog.Debug("relay refused connection (429), retrying", "relay_host", relayURL, "attempt", attempt+1, "delay_ms", delay.Milliseconds())
 		t := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():

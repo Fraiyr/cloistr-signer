@@ -108,6 +108,7 @@ func (ss *SQLiteStorage) initSchema() error {
 		mfa_secret TEXT,
 		backup_codes TEXT,  -- JSON array
 		backup_codes_used INTEGER DEFAULT 0,
+		mfa_last_step INTEGER DEFAULT 0,
 		failed_login_attempts INTEGER DEFAULT 0,
 		locked_until TEXT,
 		created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -2047,6 +2048,10 @@ func (ss *SQLiteStorage) DeleteUser(ctx context.Context, id string) error {
 func (ss *SQLiteStorage) CheckDeleteUser(ctx context.Context, id string) error {
 	_, err := deleteUserTx(ctx, ss.db, id, "?1", "signer_nip46_sessions", false)
 	return err
+}
+
+func (ss *SQLiteStorage) UseMFAStep(ctx context.Context, userID string, step int64) (bool, error) {
+	return useMFAStep(ctx, ss.db, `UPDATE signer_web_accounts SET mfa_last_step = ?2 WHERE id = ?1 AND COALESCE(mfa_last_step, 0) < ?2`, userID, step)
 }
 
 func (ss *SQLiteStorage) ConsumeBackupCode(ctx context.Context, userID, hashedCode string) (bool, error) {

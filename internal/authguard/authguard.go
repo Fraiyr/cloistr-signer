@@ -8,6 +8,7 @@ package authguard
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -124,15 +125,56 @@ func (a *Attempt) release(ctx context.Context) {
 	a.keys = nil
 }
 
-// CheckMFA accepts a valid TOTP code, or a backup code which it consumes and
-// persists before accepting, so each backup code works once.
-func (g *Guard) CheckMFA(ctx context.Context, user *storage.User, code string) bool {
-	if auth.ValidateMFACode(user.MFASecret, code) {
-		return true
+// Why a two-factor code was not accepted.
+var (
+	ErrCodeWrong = errors.New("wrong two-factor code")
+	// ErrCodeUsed: the code is right, but it, or one after it, was accepted before.
+	// Nobody guessed anything, and the person's app may still show it, so it does
+	// not count as a failed attempt.
+	ErrCodeUsed = errors.New("two-factor code used already")
+	// ErrCodeUnchecked: the database did not take the code as used. It is refused,
+	// but it says nothing against the person, so it does not count either.
+	ErrCodeUnchecked = errors.New("two-factor code could not be checked")
+)
+
+// What the person is told after ErrCodeUsed and ErrCodeUnchecked.
+const (
+	CodeUsedMessage      = "This code was used already. Wait for the next one."
+	CodeUncheckedMessage = "The code cannot be checked right now. Try again in a moment."
+)
+
+// CodeCounts reports whether a refused code is a failed attempt: only a wrong one is.
+func CodeCounts(err error) bool {
+	return !errors.Is(err, ErrCodeUsed) && !errors.Is(err, ErrCodeUnchecked)
+}
+
+// CheckTOTP accepts a valid TOTP code once: whoever saw it typed cannot use it for
+// the rest of its time. Of two at once, on whichever replicas, one is accepted.
+func (g *Guard) CheckTOTP(ctx context.Context, user *storage.User, code string) error {
+	step, ok := auth.MFACodeStep(user.MFASecret, code, time.Now())
+	if !ok {
+		return ErrCodeWrong
+	}
+	first, err := g.Store.UseMFAStep(ctx, user.ID, step)
+	if err != nil {
+		slog.Error("could not record a two-factor code as used; refusing it", "user_id", user.ID, "error", err)
+		return ErrCodeUnchecked
+	}
+	if !first {
+		return ErrCodeUsed
+	}
+	return nil
+}
+
+// CheckMFA accepts a valid TOTP code (see CheckTOTP), or a backup code which it
+// consumes and persists before accepting, so each code works once.
+func (g *Guard) CheckMFA(ctx context.Context, user *storage.User, code string) error {
+	if err := g.CheckTOTP(ctx, user, code); !errors.Is(err, ErrCodeWrong) {
+		return err
 	}
 	idx := auth.ValidateBackupCode(code, user.BackupCodes)
 	if idx < 0 {
-		return false
+		return ErrCodeWrong
 	}
 	// Remove exactly this code in storage, touching no other column: a full
 	// UpdateUser from this request's copy of the user could overwrite a lockout
@@ -140,14 +182,14 @@ func (g *Guard) CheckMFA(ctx context.Context, user *storage.User, code string) b
 	ok, err := g.Store.ConsumeBackupCode(ctx, user.ID, user.BackupCodes[idx])
 	if err != nil {
 		slog.Error("could not consume backup code; refusing it", "user_id", user.ID, "error", err)
-		return false
+		return ErrCodeUnchecked
 	}
 	if !ok {
-		return false
+		return ErrCodeWrong
 	}
 	user.BackupCodes = append(user.BackupCodes[:idx:idx], user.BackupCodes[idx+1:]...)
 	user.BackupCodesUsed++
-	return true
+	return nil
 }
 
 // Account settings that a signed-in session can reach and that check a code

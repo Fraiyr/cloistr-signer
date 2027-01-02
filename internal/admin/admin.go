@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
@@ -46,6 +47,7 @@ type Handler struct {
 	signerPubkey string            // The pubkey to use for sending DMs
 	signerPriv   string            // The private key for signing/encrypting
 	encryptor    *crypto.Encryptor // at-rest encryption for created keys; nil = create_key refuses
+	done         sync.Map          // IDs of the admin messages already taken
 }
 
 // New creates a new admin handler
@@ -158,6 +160,12 @@ func (h *Handler) handleEvent(event *nostr.Event) {
 	// Verify sender is an admin
 	if !h.isAdmin(event.PubKey) {
 		slog.Debug("ignoring DM from non-admin", "pubkey", shorten.ID(event.PubKey))
+		return
+	}
+
+	// Every relay hands the message over, and again after a lost connection. A
+	// command runs once.
+	if _, again := h.done.LoadOrStore(event.ID, true); again {
 		return
 	}
 
@@ -658,7 +666,7 @@ func (h *Handler) sendDM(ctx context.Context, signerPubkey, privateKey, recipien
 			// For DMs, publish to recipient's all relays (both read and write)
 			relaysToPublish = prefs.AllRelays()
 			slog.Debug("using recipient relay preferences",
-				"recipient", shorten.ID(recipientPubkey),
+				"to", shorten.ID(recipientPubkey),
 				"relays", relaysToPublish,
 				"source", prefs.Source,
 			)
@@ -671,8 +679,8 @@ func (h *Handler) sendDM(ctx context.Context, signerPubkey, privateKey, recipien
 		for _, relayURL := range relaysToPublish {
 			if err := h.relayClient.PublishToRelay(ctx, relayURL, &event); err != nil {
 				slog.Debug("failed to publish DM to recipient relay",
-					"recipient", shorten.ID(recipientPubkey),
-					"relay", relayURL,
+					"to", shorten.ID(recipientPubkey),
+					"relay_host", relayURL,
 					"error", err,
 				)
 				continue
