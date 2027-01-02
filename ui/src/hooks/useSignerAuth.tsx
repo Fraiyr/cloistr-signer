@@ -36,6 +36,9 @@ import { signedOutElsewhere } from '../lib/signedOutElsewhere';
 import { unlockShareStorage, lockShareStorage } from '../lib/frostStorage';
 import type { User, LoginRequest, RegisterRequest } from '../types/api';
 
+// A sign-in made just now is renewed for the first time after this.
+const FIRST_RENEWAL_MS = 60_000;
+
 // ============================================
 // Types
 // ============================================
@@ -130,6 +133,8 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
   const [logoutFailed, setLogoutFailed] = useState(false);
   // Bumped when a sign-in changes the person, to rebuild the page from nothing.
   const [pageEpoch, setPageEpoch] = useState(0);
+  // The sign-in was made on this page a moment ago: it needs no renewal yet.
+  const signedInNowRef = useRef(false);
   const queryClient = useQueryClient();
 
   // Nostr auth from SharedAuthProvider
@@ -168,6 +173,7 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
     localStorage.setItem(STORAGE_KEYS.TOKEN, newToken);
     localStorage.setItem(STORAGE_KEYS.TOKEN_EXPIRY, expiresAt);
     localStorage.setItem(STORAGE_KEYS.USER, JSON.stringify(newUser));
+    signedInNowRef.current = true;
     setToken(newToken);
     setSessionMode(false);
     apiClient.setToken(newToken);
@@ -305,16 +311,36 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
     setLoginModalOpen(true);
   }, []);
 
+  // Recognize the shared .cloistr.xyz signer session cookie, so that the signer's
+  // own UI does not demand a password when you are already signed in across the
+  // suite. getMe() rides the cookie (apiClient always sends credentials:'include').
+  // This is VIEW-ONLY: FROST shares stay locked (no password derived), so
+  // destructive key operations must step up to re-auth (Option B) first.
+  const adoptSharedSession = useCallback(async () => {
+    try {
+      const sessionUser = await apiClient.getMe();
+      // A password sign-in that came in meanwhile is more than this one.
+      if (shownAccountRef.current !== null) return;
+      showAccount(sessionUser);
+      setSessionMode(true);
+    } catch {
+      // No shared session either: stay signed out (welcome screen).
+    }
+  }, [showAccount]);
+
   const hideLoginModal = useCallback(() => {
     setLoginModalOpen(false);
     setError(null);
+    // After a passkey or a Lightning wallet the modal has set the shared session
+    // and only closes: the sign-in is there to be picked up.
+    if (shownAccountRef.current === null) void adoptSharedSession();
     // If a step-up was awaiting this modal and it's dismissed without full
     // auth, resolve it as cancelled.
     if (stepUpResolverRef.current) {
       stepUpResolverRef.current(false);
       stepUpResolverRef.current = null;
     }
-  }, []);
+  }, [adoptSharedSession]);
 
   // Step-up gate. Full auth = local JWT present AND not view-only sessionMode
   // (FROST unlocked). Otherwise open the login modal and await completion.
@@ -368,9 +394,15 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
       },
     });
     const id = setInterval(tick, KEEPALIVE_INTERVAL_MS);
-    void tick();
+    // A stored sign-in is renewed at once: the visit may be short. One made just now
+    // is new, and the server may still be writing it.
+    let first: ReturnType<typeof setTimeout> | undefined;
+    if (signedInNowRef.current) first = setTimeout(tick, FIRST_RENEWAL_MS);
+    else void tick();
+    signedInNowRef.current = false;
     return () => {
       stopped = true;
+      clearTimeout(first);
       clearInterval(id);
     };
   }, [hasLocalToken]);
@@ -422,28 +454,16 @@ export function SignerAuthProvider({ children }: SignerAuthProviderProps) {
           }
         }
 
-        // No usable local JWT. Recognize the shared .cloistr.xyz signer session
-        // cookie so signer's own UI doesn't demand a fresh password when you're
-        // already signed in across the suite. getMe() rides the cookie
-        // (apiClient always sends credentials:'include'). This is VIEW-ONLY:
-        // FROST shares stay locked (no password derived), so destructive key
-        // operations must step up to re-auth (Option B) before they can run.
+        // No usable local JWT: the shared session, if there is one.
         clearAuthState();
-        try {
-          apiClient.setToken(null);
-          const sessionUser = await apiClient.getMe();
-          showAccount(sessionUser);
-          setSessionMode(true);
-        } catch {
-          // No shared session either — stay logged out (welcome screen).
-        }
+        await adoptSharedSession();
       } finally {
         setLoading(false);
       }
     };
 
     initAuth();
-  }, [clearAuthState, showAccount]);
+  }, [adoptSharedSession, clearAuthState, showAccount]);
 
   // ==========================================
   // Context value
