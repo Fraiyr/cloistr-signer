@@ -5,6 +5,8 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -58,9 +60,17 @@ func TestConnect_WaitsForTheDiskOnce(t *testing.T) {
 	if rr := sessionPOST(t, h); rr.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", rr.Code, rr.Body)
 	}
-	for _, want := range []string{`"slow connect"`, "outcome=success", "auth_ms=", "key_unlock_ms=", "grant_write_ms=22", "ack_ms="} {
+	for _, want := range []string{`"slow connect"`, "outcome=success", "auth_ms=", "key_unlock_ms=", "ack_ms="} {
 		if !strings.Contains(log.String(), want) {
 			t.Errorf("the log does not say %s:\n%s", want, log.String())
 		}
+	}
+	// At least the time the disk took; more on a busy machine.
+	m := regexp.MustCompile(`grant_write_ms=(\d+)`).FindStringSubmatch(log.String())
+	if m == nil {
+		t.Fatalf("the log does not say grant_write_ms:\n%s", log.String())
+	}
+	if ms, _ := strconv.Atoi(m[1]); ms < int((2 * wait).Milliseconds()) {
+		t.Errorf("grant_write_ms=%d, want at least %d", ms, (2 * wait).Milliseconds())
 	}
 }

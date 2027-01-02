@@ -84,6 +84,9 @@ func TestLogs_HoldNothingAboutARequest(t *testing.T) {
 	for end := time.Now().Add(10 * time.Second); strings.Count(logs.String(), `"msg":"audit"`) < 3 && time.Now().Before(end); {
 		time.Sleep(10 * time.Millisecond)
 	}
+	for end := time.Now().Add(10 * time.Second); s.inFlight.Load() > 0 && time.Now().Before(end); {
+		time.Sleep(time.Millisecond) // the last lines come after the audit line
+	}
 	out := logs.String()
 	for _, want := range []string{`"outcome":"signed"`, `"outcome":"failed"`, "received NIP-46 request", "wss://relay.example"} {
 		if !strings.Contains(out, want) {
@@ -135,6 +138,8 @@ func TestLogs_APrivateMessageNamesNobody(t *testing.T) {
 	// the key; here as in production that is done before.
 	s.keyRelayManager.GetClient(t.Context(), pk, sk, nil)
 	before := len(logs.String())
+	// The log is the whole process's: a request of another test may end in it.
+	const completed = `"msg":"request completed","request_id":"own"`
 	calls := []NIP46Request{
 		{Method: "nip44_encrypt", Params: []string{friend, "hello"}},
 		{Method: "nip04_encrypt", Params: []string{friend, "hello"}},
@@ -146,7 +151,7 @@ func TestLogs_APrivateMessageNamesNobody(t *testing.T) {
 		{Method: "nip04_decrypt", Params: []string{friend, "x"}}, // refused: not in the grant
 	}
 	for _, c := range calls {
-		c.ID = "r"
+		c.ID = "own"
 		req, _ := json.Marshal(c)
 		enc, err := nip44.Encrypt(string(req), conv)
 		if err != nil {
@@ -158,11 +163,11 @@ func TestLogs_APrivateMessageNamesNobody(t *testing.T) {
 		}
 		s.handleEventWithRelay(ev, "")
 	}
-	for end := time.Now().Add(10 * time.Second); strings.Count(logs.String(), `"msg":"request completed"`) < len(calls) && time.Now().Before(end); {
+	for end := time.Now().Add(10 * time.Second); strings.Count(logs.String(), completed) < len(calls) && time.Now().Before(end); {
 		time.Sleep(10 * time.Millisecond)
 	}
 	out := logs.String()[before:]
-	if n := strings.Count(out, `"msg":"request completed"`); n != len(calls) {
+	if n := strings.Count(out, completed); n != len(calls) {
 		t.Fatalf("%d of %d requests completed:\n%s", n, len(calls), out)
 	}
 	if n, _ := s.auditLogger.Query(t.Context(), &audit.Filter{Types: []audit.EventType{audit.EventSignCompleted}}); len(n) < 4 {
