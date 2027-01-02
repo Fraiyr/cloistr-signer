@@ -334,8 +334,8 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 		// Handle auth required
 		if isAuthRequired(err) || isRestricted(err) {
 			slog.Debug("auth required, authenticating", "relay_host", url)
-			if authErr := c.authenticateRelay(ctx, relay); authErr == nil {
-				err = relayaddr.Refused(relay.Publish(ctx, *event))
+			if authErr := c.authenticateRelay(ctx, currentRelay); authErr == nil {
+				err = relayaddr.Refused(currentRelay.Publish(ctx, *event))
 				if err == nil {
 					return nil
 				}
@@ -350,15 +350,18 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 			if powErr != nil {
 				return powErr
 			}
-			err = relayaddr.Refused(relay.Publish(ctx, *powEvent))
+			// From here on this one is sent: a second one would be another event,
+			// and the relay may have this one without having said so.
+			event = powEvent
+			err = relayaddr.Refused(currentRelay.Publish(ctx, *event))
 			if err == nil {
 				return nil
 			}
 
 			// POW event might still need auth
 			if isAuthRequired(err) || isRestricted(err) {
-				if authErr := c.authenticateRelay(ctx, relay); authErr == nil {
-					err = relayaddr.Refused(relay.Publish(ctx, *powEvent))
+				if authErr := c.authenticateRelay(ctx, currentRelay); authErr == nil {
+					err = relayaddr.Refused(currentRelay.Publish(ctx, *event))
 					if err == nil {
 						return nil
 					}

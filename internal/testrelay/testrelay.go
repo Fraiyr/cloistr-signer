@@ -7,6 +7,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -32,6 +33,9 @@ type Relay struct {
 	refuse   string
 	refuseEv string
 	events   int
+	onEvent  func(nth int, ev *nostr.Event) (reason string, hangUp bool)
+	ids      []string
+	authed   map[*conn]bool
 	dials    int
 }
 
@@ -100,6 +104,22 @@ func (r *Relay) RefuseEvents(reason string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.refuseEv = reason
+}
+
+// OnEvent decides about each event, the first being 1: the reason of an OK false (""
+// takes it, "auth-required" takes it after a sign-in on that connection), or hanging
+// up without an answer.
+func (r *Relay) OnEvent(f func(nth int, ev *nostr.Event) (reason string, hangUp bool)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onEvent = f
+}
+
+// EventIDs are the ids of the events that were sent, in order.
+func (r *Relay) EventIDs() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.ids)
 }
 
 // Events is how many events were sent to the relay.
@@ -191,12 +211,35 @@ func (r *Relay) serve(w http.ResponseWriter, req *http.Request) {
 				}
 			}
 			r.mu.Unlock()
+		case *nostr.AuthEnvelope:
+			r.mu.Lock()
+			if r.authed == nil {
+				r.authed = make(map[*conn]bool)
+			}
+			r.authed[c] = true
+			r.mu.Unlock()
+			c.send(&nostr.OKEnvelope{EventID: env.Event.ID, OK: true})
 		case *nostr.EventEnvelope:
 			ev := env.Event
 			r.mu.Lock()
 			r.events++
-			reason := r.refuseEv
+			r.ids = append(r.ids, ev.ID)
+			reason, hangUp := r.refuseEv, false
+			if r.onEvent != nil {
+				reason, hangUp = r.onEvent(r.events, &ev)
+			}
+			if reason == "auth-required" && r.authed[c] {
+				reason = ""
+			}
 			r.mu.Unlock()
+			if hangUp {
+				return // without an answer, as a relay that is being replaced
+			}
+			if reason == "auth-required" {
+				challenge := "sign in"
+				c.send(&nostr.AuthEnvelope{Challenge: &challenge})
+				reason = "auth-required: sign in first"
+			}
 			if reason != "" {
 				c.send(&nostr.OKEnvelope{EventID: ev.ID, OK: false, Reason: reason})
 				continue

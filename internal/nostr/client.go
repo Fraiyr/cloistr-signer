@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -221,24 +223,17 @@ func (c *Client) Disconnect() {
 
 // Publish publishes an event to all connected relays
 func (c *Client) Publish(ctx context.Context, event *nostr.Event) error {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
 	var lastErr error
 	successCount := 0
 
-	for url, relay := range c.relays {
-		err := relayaddr.Refused(relay.Publish(ctx, *event))
-		if err != nil {
-			// Check if auth is required
-			if c.authKey != "" && isAuthRequired(err) {
-				slog.Info("auth required, authenticating", "relay_host", url)
-				if authErr := c.authenticateRelay(ctx, relay); authErr != nil {
-					slog.Warn("auth failed", "relay_host", url, "error", authErr)
-				} else {
-					// Retry publish after auth
-					err = relayaddr.Refused(relay.Publish(ctx, *event))
-				}
+	for _, url := range c.sharedRelays() {
+		relay, err := c.publishRetrying(ctx, url, *event, 1)
+		if err != nil && relay != nil && c.authKey != "" && isAuthRequired(err) {
+			slog.Info("auth required, authenticating", "relay_host", url)
+			if authErr := c.authenticateRelay(ctx, relay); authErr != nil {
+				slog.Warn("auth failed", "relay_host", url, "error", authErr)
+			} else {
+				err = relayaddr.Refused(relay.Publish(ctx, *event))
 			}
 		}
 
@@ -257,117 +252,57 @@ func (c *Client) Publish(ctx context.Context, event *nostr.Event) error {
 	return lastErr
 }
 
-// publishWithRateLimitRetry attempts to publish an event with automatic retry on transient errors
-func publishWithRateLimitRetry(ctx context.Context, relay *nostr.Relay, event nostr.Event, maxRetries int) error {
-	var err error
+// publishRetrying publishes an event to one of the shared relays, again after errors
+// that may pass, and over a new connection when the old one is lost. It is always the
+// same event: a relay that did not answer may have it. It returns the connection used.
+func (c *Client) publishRetrying(ctx context.Context, url string, event nostr.Event, maxRetries int) (*nostr.Relay, error) {
 	backoff := 1 * time.Second
 
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		err = relayaddr.Refused(relay.Publish(ctx, event))
+	for attempt := 0; ; attempt++ {
+		relay, err := c.liveRelay(ctx, url)
 		if err == nil {
-			return nil
+			if err = relayaddr.Refused(relay.Publish(ctx, event)); err == nil {
+				return relay, nil
+			}
 		}
 
-		// Retry any error that isn't definitively non-retryable
-		if !isRetryableError(err) || attempt == maxRetries {
-			return err
+		// A relay that asks for a sign-in or for work asks again until it gets it.
+		asks := isAuthRequired(err) || isRestricted(err) || parsePowRequirement(relayaddr.Text(err)) > 0
+		if asks || !isRetryableError(err) || attempt == maxRetries {
+			return relay, err
+		}
+		if attempt == 0 && isConnectionClosed(err) {
+			continue // the relay restarted or closed an idle connection: dial at once
 		}
 
 		// Wait with exponential backoff before retrying
-		slog.Debug("retryable error, waiting before retry", "relay_host", relay.URL, "backoff", backoff, "attempt", attempt+1, "error", err.Error())
+		slog.Debug("retryable error, waiting before retry", "relay_host", url, "backoff", backoff, "attempt", attempt+1, "error", err.Error())
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return relay, ctx.Err()
 		case <-time.After(backoff):
 		}
-		backoff *= 2
-		if backoff > 30*time.Second {
-			backoff = 30 * time.Second
-		}
+		backoff = min(backoff*2, 30*time.Second)
 	}
-	return err
+}
+
+// sharedRelays returns the addresses that were connected at some time. The caller
+// publishes without holding c.mu, which reopening a connection needs.
+func (c *Client) sharedRelays() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return slices.Collect(maps.Keys(c.relays))
 }
 
 // PublishWithAdaptivePow publishes an event, automatically mining POW if required by relays.
 // The privateKey is needed to re-sign the event after adding the POW nonce tag,
 // and also for NIP-42 authentication (so event.pubkey matches authenticated identity).
 func (c *Client) PublishWithAdaptivePow(ctx context.Context, event *nostr.Event, privateKey string) error {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
 	var lastErr error
 	successCount := 0
 
-	for url, relay := range c.relays {
-		err := publishWithRateLimitRetry(ctx, relay, *event, 3)
-		if err != nil {
-			// Check if auth is required or restricted (must auth as event pubkey)
-			if privateKey != "" && (isAuthRequired(err) || isRestricted(err)) {
-				slog.Info("auth required, authenticating with event key", "relay_host", url)
-				// Authenticate with the signing key (privateKey), not the global authKey
-				// This ensures event.pubkey matches authenticated identity
-				if authErr := c.authenticateRelayWithKey(ctx, relay, privateKey); authErr != nil {
-					slog.Warn("auth failed", "relay_host", url, "error", authErr)
-				} else {
-					// Retry publish after auth
-					err = publishWithRateLimitRetry(ctx, relay, *event, 3)
-				}
-			}
-		}
-
-		// Check if POW is required
-		if err != nil {
-			difficulty := parsePowRequirement(relayaddr.Text(err))
-			if difficulty > 0 && privateKey != "" {
-				slog.Info("relay requires POW, mining...", "relay_host", url, "difficulty", difficulty)
-
-				// Create a fresh unsigned event for POW mining
-				unsignedEvent := nostr.Event{
-					Kind:      event.Kind,
-					Content:   event.Content,
-					CreatedAt: nostr.Timestamp(time.Now().Unix()),
-					Tags:      event.Tags,
-					PubKey:    event.PubKey,
-				}
-
-				// Mine POW with 60 second timeout
-				powCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-				start := time.Now()
-				nonceTag, powErr := nip13.DoWork(powCtx, unsignedEvent, difficulty)
-				cancel()
-
-				if powErr != nil {
-					slog.Warn("POW mining failed", "relay_host", url, "error", powErr)
-					lastErr = powErr
-					continue
-				}
-
-				unsignedEvent.Tags = append(unsignedEvent.Tags, nonceTag)
-				slog.Info("POW mined", "relay_host", url, "difficulty", difficulty, "duration", time.Since(start))
-
-				if signErr := unsignedEvent.Sign(privateKey); signErr != nil {
-					slog.Warn("failed to sign POW event", "relay_host", url, "error", signErr)
-					lastErr = signErr
-					continue
-				}
-
-				// Try publishing the POW event
-				err = publishWithRateLimitRetry(ctx, relay, unsignedEvent, 3)
-
-				// POW event might still need auth
-				if err != nil && (isAuthRequired(err) || isRestricted(err)) {
-					slog.Info("auth required after POW, authenticating with event key", "relay_host", url)
-					if authErr := c.authenticateRelayWithKey(ctx, relay, privateKey); authErr != nil {
-						slog.Warn("auth failed after POW", "relay_host", url, "error", authErr)
-					} else {
-						// Retry POW event after auth
-						err = publishWithRateLimitRetry(ctx, relay, unsignedEvent, 3)
-					}
-				}
-			}
-		}
-
-		if err != nil {
+	for _, url := range c.sharedRelays() {
+		if err := c.publishOne(ctx, url, *event, privateKey); err != nil {
 			slog.Warn("failed to publish to relay", "relay_host", url, "error", err)
 			lastErr = err
 			continue
@@ -380,6 +315,57 @@ func (c *Client) PublishWithAdaptivePow(ctx context.Context, event *nostr.Event,
 		return nil
 	}
 	return lastErr
+}
+
+// publishOne publishes to one relay, signing in and mining as it asks.
+func (c *Client) publishOne(ctx context.Context, url string, event nostr.Event, privateKey string) error {
+	// Signed in as the event's key, not the global authKey, so that event.pubkey
+	// matches the authenticated identity.
+	publish := func(event nostr.Event) error {
+		relay, err := c.publishRetrying(ctx, url, event, 3)
+		if err == nil || relay == nil || privateKey == "" || !(isAuthRequired(err) || isRestricted(err)) {
+			return err
+		}
+		slog.Info("auth required, authenticating with event key", "relay_host", url)
+		if authErr := c.authenticateRelayWithKey(ctx, relay, privateKey); authErr != nil {
+			slog.Warn("auth failed", "relay_host", url, "error", authErr)
+			return err
+		}
+		_, err = c.publishRetrying(ctx, url, event, 3)
+		return err
+	}
+
+	err := publish(event)
+	if err == nil {
+		return nil
+	}
+	difficulty := parsePowRequirement(relayaddr.Text(err))
+	if difficulty == 0 || privateKey == "" {
+		return err
+	}
+	slog.Info("relay requires POW, mining...", "relay_host", url, "difficulty", difficulty)
+
+	unsignedEvent := nostr.Event{
+		Kind:      event.Kind,
+		Content:   event.Content,
+		CreatedAt: nostr.Timestamp(time.Now().Unix()),
+		Tags:      event.Tags,
+		PubKey:    event.PubKey,
+	}
+	powCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	start := time.Now()
+	nonceTag, err := nip13.DoWork(powCtx, unsignedEvent, difficulty)
+	if err != nil {
+		return fmt.Errorf("POW mining failed: %w", err)
+	}
+	// A new slice: the caller's event goes to the next relay unchanged.
+	unsignedEvent.Tags = append(slices.Clone(event.Tags), nonceTag)
+	slog.Info("POW mined", "relay_host", url, "difficulty", difficulty, "duration", time.Since(start))
+	if err := unsignedEvent.Sign(privateKey); err != nil {
+		return fmt.Errorf("failed to sign POW event: %w", err)
+	}
+	return publish(unsignedEvent)
 }
 
 // parsePowRequirement extracts the required POW difficulty from a relay error message.
