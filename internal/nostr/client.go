@@ -2,8 +2,10 @@ package nostr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,13 +15,8 @@ import (
 	"github.com/nbd-wtf/go-nostr/nip13"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
-
-// subscription holds a filter and handler pair for reconnection
-type subscription struct {
-	filters nostr.Filters
-	handler func(*nostr.Event)
-}
 
 // Client manages connections to Nostr relays
 type Client struct {
@@ -29,9 +26,9 @@ type Client struct {
 	publicURLMappings map[string]string // internal URL -> public URL for NIP-42 auth
 	mu                sync.RWMutex
 
-	// Subscription state for reconnection - supports multiple subscriptions
-	subscriptions []subscription
-	subMu         sync.RWMutex
+	// dialMu lets one listener at a time reopen a connection; the others then use it.
+	dialMu sync.Mutex
+	closed bool // set by Disconnect: listeners do not dial again
 }
 
 // NewClient creates a new relay client
@@ -97,6 +94,7 @@ func (c *Client) DialURL(relayURL string) string {
 func (c *Client) Connect(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closed = false
 
 	for _, url := range c.relayURLs {
 		relay, err := relayConnect(ctx, url)
@@ -171,6 +169,7 @@ func (c *Client) Disconnect() {
 		slog.Info("disconnected from relay", "relay_host", url)
 	}
 	c.relays = make(map[string]*nostr.Relay)
+	c.closed = true
 }
 
 // Publish publishes an event to all connected relays
@@ -534,190 +533,115 @@ func (c *Client) Subscribe(ctx context.Context, filters nostr.Filters, handler f
 	}
 }
 
-// SubscribeWithRelayInfo creates a subscription that includes the source relay URL in callbacks.
-// This enables responding only to the relay the request came from.
-func (c *Client) SubscribeWithRelayInfo(ctx context.Context, filters nostr.Filters, handler func(*nostr.Event, string)) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	for url, relay := range c.relays {
-		go func(url string, relay *nostr.Relay) {
-			sub, err := relay.Subscribe(ctx, filters)
-			if err != nil {
-				slog.Warn("failed to subscribe to relay", "relay_host", url, "error", err)
-				// Remove from map so reconnect logic can kick in
-				c.mu.Lock()
-				delete(c.relays, url)
-				metrics.SetRelayConnections(len(c.relays))
-				c.mu.Unlock()
-				return
-			}
-
-			slog.Info("subscribed to relay", "relay_host", url, "filters", filters)
-
-			for ev := range sub.Events {
-				safe.Do("handling a relay event", func() { handler(ev, url) })
-			}
-
-			// Subscription channel closed - connection dropped
-			// Remove from map so reconnect logic kicks in
-			slog.Warn("relay subscription closed, will reconnect", "relay_host", url)
-			c.mu.Lock()
-			delete(c.relays, url)
-			metrics.SetRelayConnections(len(c.relays))
-			c.mu.Unlock()
-		}(url, relay)
-	}
-}
-
-// SubscribeWithRelayInfoReconnect maintains a subscription with relay info and automatic reconnection
-func (c *Client) SubscribeWithRelayInfoReconnect(ctx context.Context, filters nostr.Filters, handler func(*nostr.Event, string)) {
-	// Store subscription state for reconnection
-	c.subMu.Lock()
-	// We wrap the handler to convert to the old format for storage
-	wrappedHandler := func(ev *nostr.Event) {
-		// This won't be called directly - reconnect uses SubscribeWithRelayInfo
-	}
-	c.subscriptions = append(c.subscriptions, subscription{filters: filters, handler: wrappedHandler})
-	subIndex := len(c.subscriptions) - 1
-	c.subMu.Unlock()
-
-	// Subscribe with relay info
-	c.SubscribeWithRelayInfo(ctx, filters, handler)
-
-	// Only the first subscription starts the reconnect ticker
-	if subIndex == 0 {
-		go func() {
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
-
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					c.reconnectWithRelayInfoIfNeeded(ctx, filters, handler)
-				}
-			}
-		}()
-	}
-
-	// Block until context is done
-	<-ctx.Done()
-}
-
-func (c *Client) reconnectWithRelayInfoIfNeeded(ctx context.Context, filters nostr.Filters, handler func(*nostr.Event, string)) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	for _, url := range c.relayURLs {
-		if _, exists := c.relays[url]; !exists {
-			relay, err := relayConnect(ctx, url)
-			if err != nil {
-				slog.Debug("reconnect failed", "relay_host", url, "error", err)
-				continue
-			}
-			c.relays[url] = relay
-			metrics.SetRelayConnections(len(c.relays))
-			slog.Info("reconnected to relay", "relay_host", url)
-			// Don't proactively auth - wait for relay challenge or auth-required errors
-
-			// Re-establish subscription with relay info
-			go func(url string, relay *nostr.Relay) {
-				sub, err := relay.Subscribe(ctx, filters)
-				if err != nil {
-					slog.Warn("failed to subscribe on reconnected relay", "relay_host", url, "error", err)
-					// Remove from map so next reconnect cycle tries again
-					c.mu.Lock()
-					delete(c.relays, url)
-					metrics.SetRelayConnections(len(c.relays))
-					c.mu.Unlock()
-					return
-				}
-				slog.Info("subscribed on reconnected relay", "relay_host", url, "filters", filters)
-				for ev := range sub.Events {
-					safe.Do("handling a relay event", func() { handler(ev, url) })
-				}
-				// Subscription channel closed - connection dropped
-				slog.Warn("reconnected relay subscription closed, will reconnect", "relay_host", url)
-				c.mu.Lock()
-				delete(c.relays, url)
-				metrics.SetRelayConnections(len(c.relays))
-				c.mu.Unlock()
-			}(url, relay)
-		}
-	}
-}
-
-// SubscribeWithReconnect maintains a subscription with automatic reconnection
+// SubscribeWithReconnect listens on every configured relay until ctx ends.
 func (c *Client) SubscribeWithReconnect(ctx context.Context, filters nostr.Filters, handler func(*nostr.Event)) {
-	// Store subscription state for reconnection (append, don't overwrite)
-	c.subMu.Lock()
-	c.subscriptions = append(c.subscriptions, subscription{filters: filters, handler: handler})
-	subIndex := len(c.subscriptions) - 1
-	c.subMu.Unlock()
+	c.SubscribeWithRelayInfoReconnect(ctx, filters, func(ev *nostr.Event, _ string) { handler(ev) })
+}
 
-	// Subscribe to currently connected relays
-	c.Subscribe(ctx, filters, handler)
-
-	// Only the first subscription starts the reconnect ticker
-	if subIndex == 0 {
-		go func() {
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
-
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					c.reconnectIfNeeded(ctx)
-				}
-			}
-		}()
+// SubscribeWithRelayInfoReconnect listens on every configured relay until ctx
+// ends, and tells the handler which relay an event came from, so that the answer
+// can go there. Each subscription looks after itself: it comes back after a lost
+// connection whatever became of the others.
+func (c *Client) SubscribeWithRelayInfoReconnect(ctx context.Context, filters nostr.Filters, handler func(*nostr.Event, string)) {
+	for _, url := range c.relayURLs {
+		go keepListening(ctx, url, func() error { return c.listenOnce(ctx, url, filters, handler) })
 	}
-
-	// Block until context is done
 	<-ctx.Done()
 }
 
-func (c *Client) reconnectIfNeeded(ctx context.Context) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// How long a listener waits before it tries again; doubled at each try in a row.
+// A subscription that lasted longer than the longest wait starts over.
+var (
+	listenRetryFirst = time.Second
+	listenRetryMax   = 30 * time.Second
+)
 
-	// Get current subscriptions
-	c.subMu.RLock()
-	subs := make([]subscription, len(c.subscriptions))
-	copy(subs, c.subscriptions)
-	c.subMu.RUnlock()
+// keepListening calls listen, which returns when a subscription has ended, until
+// ctx ends.
+func keepListening(ctx context.Context, url string, listen func() error) {
+	wait := listenRetryFirst
+	for {
+		start := time.Now()
+		err := listen()
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(start) > listenRetryMax {
+			wait = listenRetryFirst
+		}
+		slog.Warn("not listening on relay, will try again", "relay_host", url, "wait_ms", wait.Milliseconds(), "error", err)
+		// Spread, so that replicas and listeners do not all come back at once.
+		t := time.NewTimer(wait/2 + rand.N(wait))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		wait = min(wait*2, listenRetryMax)
+	}
+}
 
-	for _, url := range c.relayURLs {
-		if _, exists := c.relays[url]; !exists {
-			relay, err := relayConnect(ctx, url)
-			if err != nil {
-				slog.Debug("reconnect failed", "relay_host", url, "error", err)
-				continue
+// listenOnce hands events over until the subscription ends. When the relay ends
+// only the subscription, the connection stays: others may be listening on it, and
+// the next try uses it again.
+func (c *Client) listenOnce(ctx context.Context, url string, filters nostr.Filters, handler func(*nostr.Event, string)) error {
+	relay, err := c.liveRelay(ctx, url)
+	if err != nil {
+		return err
+	}
+	sub, err := relay.Subscribe(ctx, filters)
+	if err != nil {
+		return err
+	}
+	defer sub.Unsub()
+	slog.Info("subscribed to relay", "relay_host", url, "filters", filters)
+	for {
+		select {
+		case ev, ok := <-sub.Events:
+			if !ok {
+				return errors.New("subscription ended")
 			}
-			c.relays[url] = relay
-			metrics.SetRelayConnections(len(c.relays))
-			slog.Info("reconnected to relay", "relay_host", url)
-
-			// Re-establish ALL subscriptions on the reconnected relay
-			for _, sub := range subs {
-				go func(url string, relay *nostr.Relay, filters nostr.Filters, handler func(*nostr.Event)) {
-					subscription, err := relay.Subscribe(ctx, filters)
-					if err != nil {
-						slog.Warn("failed to subscribe on reconnected relay", "relay_host", url, "error", err)
-						return
-					}
-					slog.Info("subscribed on reconnected relay", "relay_host", url, "filters", filters)
-					for ev := range subscription.Events {
-						safe.Do("handling a relay event", func() { handler(ev) })
-					}
-				}(url, relay, sub.filters, sub.handler)
-			}
+			safe.Do("handling a relay event", func() { handler(ev, url) })
+		case reason := <-sub.ClosedReason:
+			return fmt.Errorf("relay ended the subscription: %s", shorten.Reason(reason))
 		}
 	}
+}
+
+// liveRelay returns the shared connection to url, and opens it again if it is gone.
+func (c *Client) liveRelay(ctx context.Context, url string) (*nostr.Relay, error) {
+	c.dialMu.Lock()
+	defer c.dialMu.Unlock()
+
+	c.mu.RLock()
+	old, closed := c.relays[url], c.closed
+	c.mu.RUnlock()
+	if closed {
+		return nil, errors.New("client is disconnected")
+	}
+	if old != nil && old.IsConnected() {
+		return old, nil
+	}
+
+	// Not under mu: answers go out over the other relays meanwhile.
+	relay, err := relayConnect(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		_ = relay.Close()
+		return nil, errors.New("client is disconnected")
+	}
+	if old != nil {
+		_ = old.Close()
+	}
+	c.relays[url] = relay
+	metrics.SetRelayConnections(len(c.relays))
+	slog.Info("reconnected to relay", "relay_host", url)
+	return relay, nil
 }
 
 // GetConnectedRelays returns the list of currently connected relay URLs

@@ -279,9 +279,7 @@ func TestClient_Fields(t *testing.T) {
 // - Publish (with connected relays)
 // - PublishToRelay
 // - Subscribe
-// - SubscribeWithReconnect
 // - authenticateRelay
-// - reconnectIfNeeded
 //
 // These would require either:
 // 1. A mock Nostr relay server

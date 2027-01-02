@@ -4,15 +4,19 @@ package nostr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip04"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
 
 // DMMessage represents a structured direct message
@@ -139,8 +143,39 @@ func (c *Client) SubscribeDMs(ctx context.Context, privateKey string, handler DM
 	return nil
 }
 
-// dmEventHandler decrypts and parses DMs sent to pubkey and passes them to handler.
+// dmOverlap is how far before the end of a subscription the next one starts, for
+// senders whose clock is slow.
+const dmOverlap = time.Minute
+
+// recentIDs remembers at least the last recentIDsKept IDs and at most twice as many.
+type recentIDs struct {
+	mu       sync.Mutex
+	now, old map[string]struct{}
+}
+
+const recentIDsKept = 10000
+
+// first reports whether id is new, and remembers it.
+func (r *recentIDs) first(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.now[id]; ok {
+		return false
+	}
+	if _, ok := r.old[id]; ok {
+		return false
+	}
+	if r.now == nil || len(r.now) >= recentIDsKept {
+		r.old, r.now = r.now, make(map[string]struct{})
+	}
+	r.now[id] = struct{}{}
+	return true
+}
+
+// dmEventHandler decrypts and parses DMs sent to pubkey and passes them to handler,
+// each once: every relay hands it over, and again after a lost connection.
 func dmEventHandler(pubkey, privateKey string, handler DMHandler) func(*nostr.Event, string) {
+	var taken recentIDs
 	return func(event *nostr.Event, relayURL string) {
 		defer safe.Recover("handling a DM")
 		// Skip our own messages
@@ -168,41 +203,38 @@ func dmEventHandler(pubkey, privateKey string, handler DMHandler) func(*nostr.Ev
 			// Not a structured message, ignore
 			return
 		}
+		if !taken.first(event.ID) {
+			return
+		}
 
 		slog.Debug("received DM", "type", msg.Type, "from", event.PubKey, "relay_host", relayURL)
 		handler(event.PubKey, &msg)
 	}
 }
 
-// subscribeDMsWithAuth subscribes with NIP-42 authentication support
+// subscribeDMsWithAuth listens on every configured relay until ctx ends, with
+// NIP-42 authentication where a relay asks for it.
 func (c *Client) subscribeDMsWithAuth(ctx context.Context, privateKey string, filters nostr.Filters, handler func(*nostr.Event, string)) {
-	c.mu.Lock()
-	relays := make(map[string]*nostr.Relay, len(c.relays))
-	for url, relay := range c.relays {
-		relays[url] = relay
-	}
-	c.mu.Unlock()
-
-	for url, relay := range relays {
-		go c.subscribeDMToRelayWithAuth(ctx, privateKey, url, relay, filters, handler)
-	}
-
-	// Reconnection loop
-	go func() {
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				c.reconnectDMsWithAuth(ctx, privateKey, filters, handler)
+	for _, url := range c.relayURLs {
+		filters := filters // the next try asks only for what this one missed
+		go keepListening(ctx, url, func() error {
+			relay, err := c.liveRelay(ctx, url)
+			if err != nil {
+				return err
 			}
-		}
-	}()
-
-	// Block until context is done
+			start := time.Now()
+			c.subscribeDMToRelayWithAuth(ctx, privateKey, url, relay, filters, handler)
+			// One that ended sooner may have been refused and heard nothing.
+			if time.Since(start) > dmOverlap {
+				since := nostr.Timestamp(time.Now().Add(-dmOverlap).Unix())
+				filters = slices.Clone(filters)
+				for i := range filters {
+					filters[i].Since = &since
+				}
+			}
+			return errors.New("DM subscription ended")
+		})
+	}
 	<-ctx.Done()
 }
 
@@ -226,7 +258,7 @@ func (c *Client) subscribeDMToRelayWithAuth(ctx context.Context, privateKey, url
 			}
 			// Check if auth is required
 			if isAuthRequiredReason(reason) {
-				slog.Info("DM subscription requires auth, authenticating", "relay_host", url, "reason", reason)
+				slog.Info("DM subscription requires auth, authenticating", "relay_host", url, "reason", shorten.Reason(reason))
 				if authErr := c.authenticateRelayWithKey(ctx, relay, privateKey); authErr != nil {
 					slog.Warn("DM auth failed", "relay_host", url, "error", authErr)
 					return
@@ -240,7 +272,7 @@ func (c *Client) subscribeDMToRelayWithAuth(ctx context.Context, privateKey, url
 				}
 				slog.Info("DM resubscription successful", "relay_host", url)
 			} else {
-				slog.Warn("DM subscription closed", "relay_host", url, "reason", reason)
+				slog.Warn("DM subscription closed", "relay_host", url, "reason", shorten.Reason(reason))
 				return
 			}
 		case ev, ok := <-sub.Events:
@@ -249,25 +281,6 @@ func (c *Client) subscribeDMToRelayWithAuth(ctx context.Context, privateKey, url
 				return
 			}
 			safe.Do("handling a relay event", func() { handler(ev, url) })
-		}
-	}
-}
-
-// reconnectDMsWithAuth reconnects disconnected relays for DM subscriptions
-func (c *Client) reconnectDMsWithAuth(ctx context.Context, privateKey string, filters nostr.Filters, handler func(*nostr.Event, string)) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	for _, url := range c.relayURLs {
-		if _, exists := c.relays[url]; !exists {
-			relay, err := relayConnect(ctx, url)
-			if err != nil {
-				slog.Debug("DM reconnect failed", "relay_host", url, "error", err)
-				continue
-			}
-			c.relays[url] = relay
-			slog.Info("DM reconnected to relay", "relay_host", url)
-			go c.subscribeDMToRelayWithAuth(ctx, privateKey, url, relay, filters, handler)
 		}
 	}
 }

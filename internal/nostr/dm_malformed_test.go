@@ -25,8 +25,10 @@ func TestDMHandler_SurvivesAnyMessage(t *testing.T) {
 		panic("a bug in a message handler")
 	})
 	block := "AAAAAAAAAAAAAAAAAAAAAA=="
-	for _, content := range []string{"", block + "?iv=AAAA", "AAAA?iv=" + block, strings.Repeat("\n", 200), good, good} {
-		handle(&nostr.Event{PubKey: from, Content: content}, "wss://relay.example.test")
+	for i, content := range []string{"", block + "?iv=AAAA", "AAAA?iv=" + block, strings.Repeat("\n", 200), good, good} {
+		ev := &nostr.Event{PubKey: from, Content: content, CreatedAt: nostr.Timestamp(i)}
+		ev.ID = ev.GetID()
+		handle(ev, "wss://relay.example.test")
 	}
 	if handled != 2 {
 		t.Errorf("%d messages reached the handler, want the 2 good ones", handled)
