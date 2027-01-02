@@ -82,4 +82,4 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 )
 
-replace github.com/nbd-wtf/go-nostr => git.aegis-hq.xyz/coldforge/go-nostr v0.52.3-cloistr.5
+replace github.com/nbd-wtf/go-nostr => git.aegis-hq.xyz/coldforge/go-nostr v0.52.3-cloistr.5.1
