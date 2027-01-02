@@ -93,6 +93,9 @@ func (h *Handler) handleFrostSignRound1(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	signerSharePlain, err := enc.DecryptBytes(share.EncryptedShare)
+	if h.vaultTokenEnded(w, err, claims.UserID) {
+		return
+	}
 	if err != nil {
 		h.errorResponse(w, http.StatusInternalServerError, "failed to decrypt signer share")
 		return

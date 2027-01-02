@@ -1091,7 +1091,7 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, h.newAuthCookie(token, expiresAt))
 
 	// Logged by lt.Finish once the response is written, with duration_ms.
-	lt.Succeed("username", user.Username, "remember", req.Remember)
+	lt.Succeed("user_id", user.ID, "remember", req.Remember)
 
 	h.jsonResponse(w, http.StatusOK, map[string]interface{}{
 		"success":  true,
@@ -1183,16 +1183,13 @@ func (h *Handler) handleAPIApprove(w http.ResponseWriter, r *http.Request) {
 
 		if len(req.AllowedKinds) > 0 {
 			slog.Info("request approved via web with kind restriction",
-				"id", req.RequestID,
-				"method", pendingReq.Method,
-				"allowed_kinds", req.AllowedKinds)
+				"id", req.RequestID)
 		} else {
 			slog.Info("request approved via web with full access",
-				"id", req.RequestID,
-				"method", pendingReq.Method)
+				"id", req.RequestID)
 		}
 	} else {
-		slog.Info("request approved via web (one-time)", "id", req.RequestID, "method", pendingReq.Method)
+		slog.Info("request approved via web (one-time)", "id", req.RequestID)
 	}
 
 	// Delete and notify signer
@@ -1234,7 +1231,7 @@ func (h *Handler) handleAPIDeny(w http.ResponseWriter, r *http.Request) {
 	h.storage.DeletePendingRequest(r.Context(), req.RequestID)
 	h.reqHandler.DenyRequest(req.RequestID, pendingReq)
 
-	slog.Info("request denied via web", "id", req.RequestID, "method", pendingReq.Method)
+	slog.Info("request denied via web", "id", req.RequestID)
 
 	h.jsonResponse(w, http.StatusOK, map[string]interface{}{
 		"success": true,

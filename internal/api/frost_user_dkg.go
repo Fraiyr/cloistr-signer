@@ -133,6 +133,9 @@ func (h *Handler) handleFrostUserDKGFinalize(w http.ResponseWriter, r *http.Requ
 	}
 
 	encryptedShare, err := enc.EncryptBytes(result.SignerShare)
+	if h.vaultTokenEnded(w, err, claims.UserID) {
+		return
+	}
 	if err != nil {
 		slog.Error("frost user-dkg finalize: encrypt share failed", "user_id", claims.UserID, "error", err)
 		h.errorResponse(w, http.StatusInternalServerError, "failed to encrypt share")
@@ -144,6 +147,9 @@ func (h *Handler) handleFrostUserDKGFinalize(w http.ResponseWriter, r *http.Requ
 	// device is wiped, decrypt locally, and re-derive their share from
 	// the BIP39 phrase. The signer cannot decrypt this on its own.
 	encryptedUserShareAtDkg, err := enc.EncryptBytes(result.SignerShareForUser)
+	if h.vaultTokenEnded(w, err, claims.UserID) {
+		return
+	}
 	if err != nil {
 		slog.Error("frost user-dkg finalize: encrypt user-share-at-dkg failed", "user_id", claims.UserID, "error", err)
 		h.errorResponse(w, http.StatusInternalServerError, "failed to encrypt recovery material")
@@ -291,6 +297,9 @@ func (h *Handler) handleFrostUserDKGRecovery(w http.ResponseWriter, r *http.Requ
 	}
 
 	plaintext, err := enc.DecryptBytes(share.EncryptedUserShareAtDkg)
+	if h.vaultTokenEnded(w, err, claims.UserID) {
+		return
+	}
 	if err != nil {
 		slog.Error("frost recovery: decrypt user-share failed", "error", err, "key_id", keyID)
 		h.errorResponse(w, http.StatusInternalServerError, "failed to decrypt recovery material")

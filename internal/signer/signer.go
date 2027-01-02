@@ -797,9 +797,9 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 	clientPubkey := event.PubKey
 	requestStart := time.Now()
 
+	// The lines of one request name neither account, app nor method: a person's
+	// private message is an encryption and a signature, and its time is theirs.
 	slog.Info("received NIP-46 request",
-		"from", shorten.ID(clientPubkey),
-		"to", shorten.ID(targetPubkey),
 		"event_id", event.ID,
 		"source_relay", sourceRelay,
 		"event_created", time.Unix(int64(event.CreatedAt), 0).Format(time.RFC3339),
@@ -813,12 +813,6 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 
 	// Try NIP-44 first (normalize pubkey in case it has 02/03 prefix)
 	normalizedClientPubkey := normalizePubkey(clientPubkey)
-	slog.Debug("NIP-44 key normalization",
-		"original", clientPubkey,
-		"normalized", normalizedClientPubkey,
-		"original_len", len(clientPubkey),
-		"normalized_len", len(normalizedClientPubkey),
-	)
 	conversationKey, err := nip44.GenerateConversationKey(normalizedClientPubkey, privateKey)
 	if err != nil {
 		nip44Err = fmt.Errorf("conversation key: %w", err)
@@ -826,7 +820,6 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 		decrypted, nip44Err = safe.DecryptNIP44(event.Content, conversationKey)
 		if nip44Err == nil {
 			useNIP44 = true
-			slog.Info("decrypted with NIP-44")
 		}
 	}
 
@@ -846,7 +839,6 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 			)
 			return nil
 		}
-		slog.Info("decrypted with NIP-04")
 	}
 
 	var request NIP46Request
@@ -857,7 +849,6 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 
 	decryptDuration := time.Since(requestStart)
 	slog.Info("processing request",
-		"method", request.Method,
 		"request_id", request.ID,
 		"event_id", event.ID,
 		"decrypt_ms", decryptDuration.Milliseconds(),
@@ -891,7 +882,6 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 	defer func() {
 		slog.Info("request completed",
 			"request_id", request.ID,
-			"method", request.Method,
 			"total_ms", time.Since(requestStart).Milliseconds(),
 		)
 	}()
@@ -900,14 +890,14 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 	if permErr == nil {
 		// Check if method is allowed
 		if !s.isMethodAllowed(perm, request.Method) {
-			slog.Warn("method not allowed", "method", request.Method, "client", shorten.ID(clientPubkey))
+			slog.Warn("method not allowed", "client", shorten.ID(clientPubkey))
 			s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, "method not allowed", useNIP44)
 			return
 		}
 
 		// Check if this permission requires approval (hybrid mode)
 		if s.shouldRequireApproval(ctx, targetPubkey, perm) {
-			slog.Info("permission requires approval", "client", shorten.ID(clientPubkey), "method", request.Method)
+			slog.Info("permission requires approval", "client", shorten.ID(clientPubkey))
 			s.handlePendingApproval(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request, perm, useNIP44)
 			return
 		}
@@ -915,7 +905,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 		// Handle the request
 		result, err := s.handleRequest(ctx, targetPubkey, privateKey, clientPubkey, request, perm)
 		if err != nil {
-			slog.Error("request handling failed", "method", request.Method, "error", err)
+			slog.Error("request handling failed", "error", err)
 			s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, err.Error(), useNIP44)
 			return
 		}
@@ -949,7 +939,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 	// ErrNotAuthorized for "expired" and for "never existed" alike.
 	// ErrPermissionExpired wraps ErrNotAuthorized, so nothing else changes.
 	if errors.Is(permErr, storage.ErrPermissionExpired) {
-		slog.Warn("grant expired", "client", shorten.ID(clientPubkey), "method", request.Method)
+		slog.Warn("grant expired", "client", shorten.ID(clientPubkey))
 		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, "grant expired", useNIP44)
 		return
 	}
@@ -965,7 +955,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 		}
 		result, err := s.handleRequest(ctx, targetPubkey, privateKey, clientPubkey, request, fullPerm)
 		if err != nil {
-			slog.Error("request handling failed", "method", request.Method, "error", err)
+			slog.Error("request handling failed", "error", err)
 			s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, err.Error(), useNIP44)
 			return
 		}
@@ -982,7 +972,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 
 	// Said plainly, so that the page asks to sign in again instead of failing.
 	if errors.Is(permErr, storage.ErrSignInEnded) {
-		slog.Info("refused: the grant's sign-in has ended", "client", shorten.ID(clientPubkey), "method", request.Method)
+		slog.Info("refused: the grant's sign-in has ended", "client", shorten.ID(clientPubkey))
 		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, SignInEndedRefusal, useNIP44)
 		return
 	}
@@ -991,7 +981,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 	// temporary Methods:["*"] permission when RequireApproval was false, letting
 	// any relay peer sign with any held key.
 	if !s.shouldRequireApproval(ctx, targetPubkey, nil) {
-		slog.Warn("unknown client refused (no grant exists)", "client", shorten.ID(clientPubkey), "method", request.Method)
+		slog.Warn("unknown client refused (no grant exists)", "client", shorten.ID(clientPubkey))
 		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, "unauthorized", useNIP44)
 		return
 	}
@@ -1027,7 +1017,7 @@ func (s *Signer) handlePendingApproval(ctx context.Context, targetPubkey, privat
 	}
 
 	if !approved {
-		slog.Info("request denied by admin", "client", shorten.ID(clientPubkey), "method", request.Method)
+		slog.Info("request denied by admin", "client", shorten.ID(clientPubkey))
 		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, "request denied", useNIP44)
 		return
 	}
@@ -1049,12 +1039,12 @@ func (s *Signer) handlePendingApproval(ctx context.Context, targetPubkey, privat
 	// Handle the request
 	result, err := s.handleRequest(ctx, targetPubkey, privateKey, clientPubkey, request, permToUse)
 	if err != nil {
-		slog.Error("request handling failed after approval", "method", request.Method, "error", err)
+		slog.Error("request handling failed after approval", "error", err)
 		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, err.Error(), useNIP44)
 		return
 	}
 
-	slog.Info("request approved and processed", "method", request.Method, "client", shorten.ID(clientPubkey))
+	slog.Info("request approved and processed", "client", shorten.ID(clientPubkey))
 	s.sendResult(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, result, useNIP44)
 }
 
@@ -1166,7 +1156,6 @@ func (s *Signer) checkPolicyUsage(ctx context.Context, policyID, method string) 
 			if rule.MaxUsage > 0 && rule.CurrentUsage >= rule.MaxUsage {
 				slog.Warn("policy usage limit exceeded",
 					"policy_id", policyID,
-					"method", method,
 					"current", rule.CurrentUsage,
 					"max", rule.MaxUsage,
 				)
@@ -1579,11 +1568,7 @@ func (s *Signer) handleProxyRequest(ctx context.Context, targetPubkey, privateKe
 	}
 
 	// Forward the request
-	slog.Info("forwarding request to upstream",
-		"method", req.Method,
-		"upstream", shorten.ID(conn.URI.SignerPubkey),
-		"original_client", shorten.ID(clientPubkey),
-	)
+	slog.Info("forwarding request to upstream")
 
 	response, err := conn.SendRequest(ctx, req.Method, req.Params)
 	if err != nil {
@@ -1737,9 +1722,6 @@ func (s *Signer) handleSignEvent(ctx context.Context, targetPubkey, privateKey, 
 		}
 		stripFingerprintTags(&event)
 		defer applyDisposableJitter()
-	} else if event.Kind == 4 {
-		slog.Warn("kind:4 (NIP-04 DM) signed on non-disposable key; consider NIP-17 (kind:1059) for stronger metadata privacy",
-			"key_pubkey", shorten.ID(targetPubkey))
 	}
 
 	// FROST-user key dispatch: instead of ECDSA signing with a local
@@ -1768,7 +1750,6 @@ func (s *Signer) handleSignEvent(ctx context.Context, targetPubkey, privateKey, 
 		return "", err
 	}
 
-	slog.Info("signed event", "kind", event.Kind, "id", shorten.ID(event.ID))
 	return string(data), nil
 }
 
@@ -2106,7 +2087,6 @@ func (s *Signer) handleFrostUserSignEvent(ctx context.Context, key *storage.Key,
 	if err != nil {
 		return "", err
 	}
-	slog.Info("FROST-signed event via cosign", "kind", event.Kind, "id", shorten.ID(event.ID), "key", shorten.ID(key.Pubkey))
 	return string(data), nil
 }
 
@@ -2173,10 +2153,6 @@ func (s *Signer) handleBatchSign(ctx context.Context, targetPubkey, privateKey s
 				return "", fmt.Errorf("event at index %d: %s", i, reason)
 			}
 			stripFingerprintTags(&event)
-		} else if event.Kind == 4 {
-			slog.Warn("kind:4 (NIP-04 DM) signed on non-disposable key in batch; consider NIP-17 (kind:1059) for stronger metadata privacy",
-				"key_pubkey", shorten.ID(targetPubkey),
-				"index", i)
 		}
 
 		// Set pubkey and sign
@@ -2201,7 +2177,6 @@ func (s *Signer) handleBatchSign(ctx context.Context, targetPubkey, privateKey s
 	// Record batch size for performance metrics
 	metrics.RecordBatchSignSize(len(signedEvents))
 
-	slog.Info("batch signed events", "count", len(signedEvents))
 	return string(result), nil
 }
 
@@ -2213,9 +2188,6 @@ func (s *Signer) handleNIP04Encrypt(ctx context.Context, targetPubkey, privateKe
 	if s.keyIsDisposable(ctx, targetPubkey) {
 		return "", errors.New("disposable-mode key refuses nip04_encrypt (NIP-04 leaks recipient via p-tag); use nip44_encrypt with NIP-17 gift-wrap instead")
 	}
-
-	slog.Warn("nip04_encrypt called; consider nip44_encrypt with NIP-17 gift-wrap for stronger metadata privacy",
-		"key_pubkey", shorten.ID(targetPubkey))
 
 	thirdPartyPubkey := params[0]
 	plaintext := params[1]
@@ -2422,7 +2394,6 @@ func (s *Signer) sendResponse(ctx context.Context, signerPubkey, privateKey, cli
 
 	slog.Info("sent response",
 		"request_id", response.ID,
-		"to", shorten.ID(clientPubkey),
 		"relay", successRelay,
 		"event_id", event.ID,
 		"has_error", response.Error != "",
@@ -2840,7 +2811,6 @@ POST /api/v1/requests/{id}/deny`,
 
 		slog.Info("sent authorization notification to admin",
 			"admin", shorten.ID(adminPubkey),
-			"method", request.Method,
 			"client", shorten.ID(clientPubkey),
 			"used_prefs", len(relaysToPublish) > 0 && published,
 		)
@@ -2861,7 +2831,7 @@ func (s *Signer) ApproveRequest(requestID string, pendingReq *storage.PendingReq
 	// Signal approval
 	select {
 	case reqCtx.resultChan <- authResult{approved: true, perm: reqCtx.perm}:
-		slog.Info("request approved", "request_id", requestID, "method", pendingReq.Method)
+		slog.Info("request approved", "request_id", requestID)
 	default:
 		slog.Warn("approve request: could not send result, channel may be closed", "request_id", requestID)
 	}
@@ -2881,7 +2851,7 @@ func (s *Signer) DenyRequest(requestID string, pendingReq *storage.PendingReques
 	// Signal denial
 	select {
 	case reqCtx.resultChan <- authResult{approved: false}:
-		slog.Info("request denied", "request_id", requestID, "method", pendingReq.Method)
+		slog.Info("request denied", "request_id", requestID)
 	default:
 		slog.Warn("deny request: could not send result, channel may be closed", "request_id", requestID)
 	}
@@ -2950,7 +2920,6 @@ func (s *Signer) waitForAuthorization(ctx context.Context, reqCtx *pendingReques
 
 	slog.Info("waiting for authorization",
 		"request_id", requestID,
-		"method", reqCtx.request.Method,
 		"client", shorten.ID(reqCtx.clientPubkey),
 		"timeout", timeout,
 	)

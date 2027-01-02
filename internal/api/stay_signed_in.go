@@ -835,6 +835,14 @@ func signOutContext(r *http.Request) (context.Context, context.CancelFunc) {
 // them), then revokes their Vault tokens. Seals are not touched; see
 // revokeUserSeals. Errors are logged here; the caller decides what to answer.
 func (h *Handler) endSessions(ctx context.Context, userID, keep string) (int, error) {
+	// Sign-ins that ran out since the last six-hourly pass still have a token.
+	if store, ok := h.storage.(endedSessions); ok && h.vaultClient != nil {
+		over, err := store.TakeEndedUserSessions(ctx, userID)
+		if err != nil {
+			slog.Warn("end sessions: could not collect the ended ones", "user_id", userID, "error", err)
+		}
+		h.revokeVaultTokens(ctx, over)
+	}
 	sessions, listErr := h.storage.ListUserSessions(ctx, userID)
 	if listErr != nil {
 		slog.Error("end sessions: list", "user_id", userID, "error", listErr)

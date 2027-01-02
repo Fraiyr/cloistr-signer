@@ -439,7 +439,7 @@ func (h *Handler) cmdCreateKey(ctx context.Context, name string) string {
 	// Register with signer for immediate use
 	h.keyCreator.RegisterKey(pubkey, privateKey)
 
-	slog.Info("admin created key", "name", name, "pubkey", shorten.ID(pubkey))
+	slog.Info("admin created key", "pubkey", shorten.ID(pubkey))
 
 	return fmt.Sprintf(`✅ Key Created
 
@@ -468,7 +468,7 @@ func (h *Handler) cmdDeleteKey(ctx context.Context, id string) string {
 		return fmt.Sprintf("Error deleting key: %v", err)
 	}
 
-	slog.Info("admin deleted key", "id", id, "name", key.Name)
+	slog.Info("admin deleted key", "id", id)
 
 	return fmt.Sprintf("✅ Key deleted: %s (%s)", key.Name, id)
 }
@@ -529,7 +529,7 @@ func (h *Handler) cmdApprove(ctx context.Context, requestID string) string {
 	// Notify the signer to process approval
 	h.reqHandler.ApproveRequest(requestID, req)
 
-	slog.Info("admin approved request", "id", requestID, "method", req.Method)
+	slog.Info("admin approved request", "id", requestID)
 
 	return fmt.Sprintf("✅ Request approved: %s\nMethod: %s\nClient: %s",
 		requestID,
@@ -553,7 +553,7 @@ func (h *Handler) cmdDeny(ctx context.Context, requestID string) string {
 	// Notify the signer to deny
 	h.reqHandler.DenyRequest(requestID, req)
 
-	slog.Info("admin denied request", "id", requestID, "method", req.Method)
+	slog.Info("admin denied request", "id", requestID)
 
 	return fmt.Sprintf("❌ Request denied: %s\nMethod: %s\nClient: %s",
 		requestID,

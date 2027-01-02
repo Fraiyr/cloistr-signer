@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,11 +17,15 @@ import (
 func TestSharedCookie(t *testing.T) {
 	f := newStayFixture(t)
 	f.h.config.StaySignedIn.IdleDays = 90
+	// In place from the start: a sign-in goes on reading h.storage after its answer.
+	back := &loginDuringSignOut{Storage: f.store}
+	f.h.storage = back
 	login := func() (token, session, user string) {
 		resp, _ := f.loginWith(t, f.h, "until_signout", false)
 		c := claimsOf(t, f.h, resp.Token)
 		return resp.Token, c.SessionID, c.UserID
 	}
+	back.login = func() { login() }
 	ann, annSession, _ := login()
 	annElsewhere, _, _ := login()
 	ben, _, err := sessionJWT(f.h, "ben", "ben")
@@ -104,11 +109,9 @@ func TestSharedCookie(t *testing.T) {
 			}
 			// She is back before the answer is out: it must not remove the new cookie.
 			mine, _, _ = login()
-			back := &loginDuringSignOut{Storage: f.store, login: func() { login() }}
-			f.h.storage = back
+			back.armed.Store(true)
 			got := call(route.handler, route.method, mine, mine)
-			f.h.storage = f.store
-			if !back.done {
+			if back.armed.Swap(false) {
 				t.Fatal("setup: nobody signed in meanwhile")
 			}
 			if got != nil {
@@ -118,17 +121,16 @@ func TestSharedCookie(t *testing.T) {
 	}
 }
 
-// loginDuringSignOut signs the same person in right after the sign-out has ended
-// their session.
+// loginDuringSignOut, once armed, signs the same person in right after the sign-out
+// has ended their session.
 type loginDuringSignOut struct {
 	storage.Storage
 	login func()
-	done  bool
+	armed atomic.Bool
 }
 
 func (s *loginDuringSignOut) after(err error) error {
-	if err == nil && !s.done {
-		s.done = true
+	if err == nil && s.armed.Swap(false) {
 		s.login()
 	}
 	return err

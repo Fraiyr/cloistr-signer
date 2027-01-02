@@ -37,7 +37,8 @@ func TestWebLogin_LogsDuration(t *testing.T) {
 	if ok == nil {
 		t.Fatalf("no 'user logged in' line in:\n%s", logs.String())
 	}
-	if _, has := ok["duration_ms"]; !has || ok["username"] != "weblogin" {
+	_, named := ok["username"]
+	if _, has := ok["duration_ms"]; !has || named {
 		t.Fatalf("'user logged in' = %v", ok)
 	}
 

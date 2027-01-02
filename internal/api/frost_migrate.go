@@ -111,6 +111,9 @@ func (h *Handler) handleFrostMigratePathA(w http.ResponseWriter, r *http.Request
 
 	// Decrypt existing nsec.
 	nsecHex, err := enc.DecryptBytes([]byte(key.EncryptedNsec))
+	if h.vaultTokenEnded(w, err, claims.UserID) {
+		return
+	}
 	if err != nil {
 		slog.Error("migrate: decrypt existing nsec failed", "error", err, "key_id", keyID)
 		h.errorResponse(w, http.StatusInternalServerError, "failed to decrypt existing key")
@@ -185,12 +188,18 @@ func (h *Handler) handleFrostMigratePathA(w http.ResponseWriter, r *http.Request
 
 	// Encrypt p_signer for signer storage (Vault-encrypted signer share).
 	encSignerShare, err := enc.EncryptBytes(pSigner.Encode())
+	if h.vaultTokenEnded(w, err, claims.UserID) {
+		return
+	}
 	if err != nil {
 		h.errorResponse(w, http.StatusInternalServerError, "failed to encrypt signer share")
 		return
 	}
 	// Encrypt p_user for recovery-blob storage (browser fetches on demand).
 	encUserShare, err := enc.EncryptBytes(pUser.Encode())
+	if h.vaultTokenEnded(w, err, claims.UserID) {
+		return
+	}
 	if err != nil {
 		h.errorResponse(w, http.StatusInternalServerError, "failed to encrypt user share")
 		return

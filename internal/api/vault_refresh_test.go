@@ -23,7 +23,7 @@ import (
 )
 
 // fakeVaultServer is a minimal Vault stand-in: GET on a userpass user 404s
-// (EnsureUserpassPeriodic treats that as "nothing to migrate"), and
+// (EnsureUserpassTokenLife treats that as "nothing to migrate"), and
 // renew-self is handled by a caller-supplied func so each test controls the
 // response per token and can observe concurrency/call counts.
 func fakeVaultServer(t *testing.T, renew func(w http.ResponseWriter, r *http.Request)) *httptest.Server {

@@ -981,7 +981,7 @@ func (ss *SQLiteStorage) CreateKey(ctx context.Context, key *Key) error {
 		INSERT INTO signer_keys (id, name, pubkey, key_type, encrypted_nsec, encryption_method, bunker_uri, upstream_pubkey, require_approval, disposable_mode, cover_traffic, tor_egress, relays, created_at, created_by, owner_id, single_grant)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		key.ID, nullStr(key.Name), key.Pubkey, keyType, nullStr(key.EncryptedNsec), encryptionMethod,
-		nullStr(key.BunkerURI), nullStr(key.UpstreamPubkey), boolToInt(key.RequireApproval),
+		nullStr(SealSecret(ss.secrets, SecretBunkerURI, key.ID, key.BunkerURI)), nullStr(key.UpstreamPubkey), boolToInt(key.RequireApproval),
 		boolToInt(key.DisposableMode), boolToInt(key.CoverTraffic), boolToInt(key.TorEgress),
 		stringsToJSONArray(key.Relays), formatTime(key.CreatedAt), nullStr(key.CreatedBy), nullStr(key.OwnerID), boolToInt(key.SingleGrant))
 	if err != nil {
@@ -1236,7 +1236,7 @@ func (ss *SQLiteStorage) UpdateKey(ctx context.Context, key *Key) error {
 			key_type = ?, bunker_uri = ?, upstream_pubkey = ?
 		WHERE id = ?`,
 		nullStr(key.Name), boolToInt(key.RequireApproval), boolToInt(key.DisposableMode), boolToInt(key.CoverTraffic), boolToInt(key.TorEgress), stringsToJSONArray(key.Relays),
-		key.KeyType, nullStr(key.BunkerURI), nullStr(key.UpstreamPubkey), key.ID)
+		key.KeyType, nullStr(SealSecret(ss.secrets, SecretBunkerURI, key.ID, key.BunkerURI)), nullStr(key.UpstreamPubkey), key.ID)
 	if err != nil {
 		return err
 	}
@@ -1656,7 +1656,7 @@ func (ss *SQLiteStorage) CreateUserSession(ctx context.Context, session *UserSes
 	_, err := ss.db.ExecContext(ctx, `
 		INSERT INTO signer_web_sessions (id, user_id, token, vault_token, user_agent, ip_address, remember_device, last_activity, expires_at, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		session.ID, session.UserID, session.Token, nullStr(session.VaultToken),
+		session.ID, session.UserID, session.Token, nullStr(SealSecret(ss.secrets, SecretWebSession, session.ID, session.VaultToken)),
 		session.UserAgent, session.IPAddress, boolToInt(session.RememberDevice),
 		nullTimeStr(session.LastActivity), formatTime(session.ExpiresAt), formatTime(session.CreatedAt))
 	return err
@@ -1823,7 +1823,7 @@ func (ss *SQLiteStorage) CreateUser(ctx context.Context, user *User) error {
 		INSERT INTO signer_web_accounts (id, username, email, password_hash, mfa_enabled, mfa_secret, backup_codes, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		user.ID, user.Username, nullStr(user.Email), user.PasswordHash,
-		boolToInt(user.MFAEnabled), nullStr(user.MFASecret), string(backupCodes), formatTime(user.CreatedAt))
+		boolToInt(user.MFAEnabled), nullStr(SealSecret(ss.secrets, SecretMFA, user.ID, user.MFASecret)), string(backupCodes), formatTime(user.CreatedAt))
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			return errors.New("user already exists")
@@ -1991,7 +1991,7 @@ func (ss *SQLiteStorage) UpdateUser(ctx context.Context, user *User) error {
 			backup_codes = ?, backup_codes_used = ?, failed_login_attempts = ?,
 			locked_until = ?, last_login_at = ?, last_login_ip = ?
 		WHERE id = ?`,
-		nullStr(user.Email), boolToInt(user.MFAEnabled), nullStr(user.MFASecret),
+		nullStr(user.Email), boolToInt(user.MFAEnabled), nullStr(SealSecret(ss.secrets, SecretMFA, user.ID, user.MFASecret)),
 		string(backupCodes), user.BackupCodesUsed, user.FailedLoginAttempts,
 		nullTimeStr(user.LockedUntil), nullTimeStr(user.LastLoginAt), nullStr(user.LastLoginIP), user.ID)
 	return err
@@ -2582,7 +2582,7 @@ func (ss *SQLiteStorage) CreateFrostShare(ctx context.Context, share *FrostShare
 		INSERT INTO signer_frost_shares (id, frost_key_id, share_index, encrypted_share, holder_pubkey, holder_bunker_uri, is_local, public_share, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		share.ID, share.FrostKeyID, share.ShareIndex, share.EncryptedShare, nullStr(share.HolderPubkey),
-		nullStr(share.HolderBunkerURI), boolToInt(share.IsLocal), share.PublicShare, formatTime(share.CreatedAt))
+		nullStr(SealSecret(ss.secrets, SecretShareHolder, share.ID, share.HolderBunkerURI)), boolToInt(share.IsLocal), share.PublicShare, formatTime(share.CreatedAt))
 	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed") {
 		return ErrFrostShareExists
 	}
@@ -2885,7 +2885,7 @@ func (ss *SQLiteStorage) CreateSession(ctx context.Context, session *Session) er
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		session.ID, session.KeyID, session.ClientPubkey, stringsToJSONArray(session.Permissions),
 		formatTime(session.CreatedAt), formatTime(session.ExpiresAt),
-		nullStr(session.VaultToken))
+		nullStr(SealSecret(ss.secrets, SecretAppSession, session.ID, session.VaultToken)))
 	return err
 }
 
@@ -3278,7 +3278,7 @@ func (ss *SQLiteStorage) UpdateUserSessionActivity(ctx context.Context, id strin
 
 func (ss *SQLiteStorage) UpdateUserSessionVaultToken(ctx context.Context, id, vaultToken string) error {
 	_, err := ss.db.ExecContext(ctx, `
-		UPDATE signer_web_sessions SET vault_token = ?, vault_token_dead_at = NULL, vault_token_lease_end = NULL WHERE id = ?`, nullStr(vaultToken), id)
+		UPDATE signer_web_sessions SET vault_token = ?, vault_token_dead_at = NULL, vault_token_lease_end = NULL WHERE id = ?`, nullStr(SealSecret(ss.secrets, SecretWebSession, id, vaultToken)), id)
 	return err
 }
 

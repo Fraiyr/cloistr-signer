@@ -66,8 +66,8 @@ func TestLogin_LogsDuration(t *testing.T) {
 	if _, has := ok["duration_ms"]; !has {
 		t.Fatalf("'user logged in' has no duration_ms: %v", ok)
 	}
-	if ok["username"] != exportUsername || ok["user_id"] != exportUserID {
-		t.Fatalf("'user logged in' lost its fields: %v", ok)
+	if _, has := ok["username"]; has || ok["user_id"] != exportUserID {
+		t.Fatalf("'user logged in' names the account or lost its id: %v", ok)
 	}
 
 	logs.Reset()

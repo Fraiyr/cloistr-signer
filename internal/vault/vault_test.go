@@ -488,6 +488,9 @@ func TestClient_CreateUserpassAccount(t *testing.T) {
 			if payload["token_period"] != "24h" {
 				t.Errorf("token_period = %v, want 24h", payload["token_period"])
 			}
+			if payload["token_explicit_max_ttl"] != float64(31*24*3600) {
+				t.Errorf("token_explicit_max_ttl = %v, want 31 days", payload["token_explicit_max_ttl"])
+			}
 			if _, ok := payload["token_max_ttl"]; ok {
 				t.Errorf("token_max_ttl must not be set on a periodic role, got %v", payload["token_max_ttl"])
 			}
@@ -995,7 +998,7 @@ func TestAuthResponse_Fields(t *testing.T) {
 	}
 }
 
-func TestClient_EnsureUserpassPeriodic(t *testing.T) {
+func TestClient_EnsureUserpassTokenLife(t *testing.T) {
 	t.Run("migrates a legacy max-ttl role", func(t *testing.T) {
 		var wrote map[string]interface{}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1019,15 +1022,18 @@ func TestClient_EnsureUserpassPeriodic(t *testing.T) {
 
 		client, _ := NewClient(&Config{Address: server.URL, Token: "service-token"})
 
-		changed, err := client.EnsureUserpassPeriodic(context.Background(), "user123")
+		changed, err := client.EnsureUserpassTokenLife(context.Background(), "user123")
 		if err != nil {
-			t.Fatalf("EnsureUserpassPeriodic() error = %v", err)
+			t.Fatalf("EnsureUserpassTokenLife() error = %v", err)
 		}
 		if !changed {
 			t.Error("expected changed=true for a legacy token_max_ttl role")
 		}
 		if wrote["token_period"] != "24h" {
 			t.Errorf("token_period = %v, want 24h", wrote["token_period"])
+		}
+		if wrote["token_explicit_max_ttl"] != float64(31*24*3600) {
+			t.Errorf("token_explicit_max_ttl = %v, want 31 days", wrote["token_explicit_max_ttl"])
 		}
 		if wrote["token_max_ttl"] != float64(0) {
 			t.Errorf("token_max_ttl = %v, want 0 (ceiling cleared)", wrote["token_max_ttl"])
@@ -1051,18 +1057,36 @@ func TestClient_EnsureUserpassPeriodic(t *testing.T) {
 				t.Error("must not rewrite a role that is already periodic")
 			}
 			w.Header().Set("Content-Type", "application/json")
-			w.Write([]byte(`{"data":{"token_policies":["p"],"token_ttl":86400,"token_period":86400}}`))
+			w.Write([]byte(`{"data":{"token_policies":["p"],"token_ttl":86400,"token_period":86400,"token_explicit_max_ttl":2678400}}`))
 		}))
 		defer server.Close()
 
 		client, _ := NewClient(&Config{Address: server.URL, Token: "service-token"})
 
-		changed, err := client.EnsureUserpassPeriodic(context.Background(), "user123")
+		changed, err := client.EnsureUserpassTokenLife(context.Background(), "user123")
 		if err != nil {
-			t.Fatalf("EnsureUserpassPeriodic() error = %v", err)
+			t.Fatalf("EnsureUserpassTokenLife() error = %v", err)
 		}
 		if changed {
 			t.Error("expected changed=false when the role is already periodic")
+		}
+	})
+
+	t.Run("gives a periodic role without a hard end one", func(t *testing.T) {
+		var wrote map[string]interface{}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				_ = json.NewDecoder(r.Body).Decode(&wrote)
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.Write([]byte(`{"data":{"token_policies":["p"],"token_ttl":86400,"token_period":86400,"token_explicit_max_ttl":0}}`))
+		}))
+		defer server.Close()
+		client, _ := NewClient(&Config{Address: server.URL, Token: "service-token"})
+		changed, err := client.EnsureUserpassTokenLife(context.Background(), "user123")
+		if err != nil || !changed || wrote["token_explicit_max_ttl"] != float64(31*24*3600) {
+			t.Errorf("changed %v, %v, wrote %v", changed, err, wrote)
 		}
 	})
 
@@ -1078,7 +1102,7 @@ func TestClient_EnsureUserpassPeriodic(t *testing.T) {
 
 		client, _ := NewClient(&Config{Address: server.URL, Token: "service-token"})
 
-		if _, err := client.EnsureUserpassPeriodic(context.Background(), "user123"); err == nil {
+		if _, err := client.EnsureUserpassTokenLife(context.Background(), "user123"); err == nil {
 			t.Error("expected an error rather than a policy-stripping rewrite")
 		}
 	})
@@ -1091,9 +1115,9 @@ func TestClient_EnsureUserpassPeriodic(t *testing.T) {
 
 		client, _ := NewClient(&Config{Address: server.URL, Token: "service-token"})
 
-		changed, err := client.EnsureUserpassPeriodic(context.Background(), "nobody")
+		changed, err := client.EnsureUserpassTokenLife(context.Background(), "nobody")
 		if err != nil {
-			t.Fatalf("EnsureUserpassPeriodic() error = %v", err)
+			t.Fatalf("EnsureUserpassTokenLife() error = %v", err)
 		}
 		if changed {
 			t.Error("expected changed=false when no role exists")

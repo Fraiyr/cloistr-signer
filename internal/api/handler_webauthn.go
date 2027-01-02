@@ -268,7 +268,7 @@ func (h *Handler) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	slog.Info("passkey registered", "user_id", claims.UserID, "cred_name", credName)
+	slog.Info("passkey registered", "user_id", claims.UserID)
 	h.jsonResponse(w, http.StatusOK, map[string]interface{}{"success": true})
 }
 
@@ -449,7 +449,7 @@ func (h *Handler) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Reques
 	// Stamp last login time.
 	_ = h.storage.UpdateLastLogin(r.Context(), user.ID, time.Now())
 
-	slog.Info("passkey login successful", "user_id", user.ID, "username", user.Username)
+	slog.Info("passkey login successful", "user_id", user.ID)
 
 	// Issue the SAME .cloistr.xyz parent-domain cookie as password login so the
 	// auth session is shared across all *.cloistr.xyz subdomains.

@@ -236,13 +236,27 @@ func indexOf(s string, c byte) int {
 	return -1
 }
 
+// methodLabel is the method as the metrics count it. Signing and encrypting are
+// one: apart, the counters of a quiet minute say that somebody sent or opened a
+// private message. A name the signer does not know is the client's own text and
+// must not become a label.
+func methodLabel(method string) string {
+	switch method {
+	case "connect", "disconnect", "ping", "get_public_key", "get_relays":
+		return method
+	case "sign_event", "batch_sign", "nip04_encrypt", "nip04_decrypt", "nip44_encrypt", "nip44_decrypt", "cloistr_ecdh_tag":
+		return "request"
+	}
+	return "other"
+}
+
 // RecordSigningRequest records a NIP-46 signing request
 func RecordSigningRequest(method string, success bool) {
 	status := "success"
 	if !success {
 		status = "error"
 	}
-	SigningRequestsTotal.WithLabelValues(method, status).Inc()
+	SigningRequestsTotal.WithLabelValues(methodLabel(method), status).Inc()
 }
 
 // RecordError records an error by type
@@ -267,7 +281,7 @@ func SetPendingRequests(count int) {
 
 // RecordSigningLatency records the latency of a NIP-46 operation
 func RecordSigningLatency(method string, duration time.Duration) {
-	SigningLatency.WithLabelValues(method).Observe(duration.Seconds())
+	SigningLatency.WithLabelValues(methodLabel(method)).Observe(duration.Seconds())
 }
 
 // RecordVaultLatency records the latency of a Vault API call

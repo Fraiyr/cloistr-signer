@@ -215,7 +215,8 @@ func logEvent(event *Event) {
 	if event.Actor != "" {
 		attrs = append(attrs, "actor", truncate(event.Actor, 20))
 	}
-	if event.Target != "" {
+	// A user event names its target by username, which no line holds.
+	if event.Target != "" && event.TargetType != "user" {
 		attrs = append(attrs, "target", truncate(event.Target, 20))
 	}
 	if event.Action != "" {
@@ -246,10 +247,21 @@ var podName = func() string {
 	return "unknown"
 }()
 
+// privateKinds make up private messages: the old form (4), the seal (13), the
+// message and the file inside it (14, 15), and the gift wraps (1059, 1060).
+var privateKinds = map[string]bool{"4": true, "13": true, "14": true, "15": true, "1059": true, "1060": true}
+
 // logSignEvent writes the durable accountability record for one signing
-// request: who (account and client, full pubkeys), what (method, kind, d tag,
-// signed event id), where (pod), when, and the outcome. Never the event content.
+// request: who (the first characters of account and client key), what (method,
+// kind), where (pod), when, and the outcome. Never the event, its id or its d
+// tag. The kinds of a private message get no line, signed or refused: every
+// message has its seal signed with the person's own key, so a line would say
+// "this account sent a private message at this second".
 func logSignEvent(event *Event) {
+	method := fmt.Sprint(event.Details["method"])
+	if privateKinds[fmt.Sprint(event.Details["event_kind"])] || (method != "sign_event" && method != "batch_sign") {
+		return // the metrics count every method, without the account
+	}
 	outcome := "signed"
 	if !event.Success {
 		outcome = "failed"
@@ -259,25 +271,21 @@ func logSignEvent(event *Event) {
 		"type", event.Type,
 		"success", event.Success,
 		"outcome", outcome,
-		"account_pubkey", event.Target,
-		"client_pubkey", event.Actor,
+		"account_pubkey", shorten.To(event.Target, 8),
+		"client_pubkey", shorten.To(event.Actor, 8),
 		"method", event.Details["method"],
 		"event_kind", event.Details["event_kind"],
-		"event_id", event.Details["event_id"],
 		"pod", podName,
 		"at", event.Timestamp.UTC().Format(time.RFC3339Nano),
 	}
-	if event.ErrorReason != "" {
+	// A refused batch is recorded with its first kind; the reason may name
+	// another one of it.
+	if event.ErrorReason != "" && method != "batch_sign" {
 		attrs = append(attrs, "reason", event.ErrorReason)
-	}
-	// The d tag names an addressable event (a page, a list); capped, since the
-	// client chooses it. Never the content.
-	if d, ok := event.Details["d_tag"].(string); ok && d != "" {
-		attrs = append(attrs, "d_tag", truncate(d, maxDTagLogLen))
 	}
 	for _, k := range []string{"proxy_key", "upstream_pubkey", "delegate_pubkey"} {
 		if v, ok := event.Details[k]; ok {
-			attrs = append(attrs, k, v)
+			attrs = append(attrs, k, shorten.To(fmt.Sprint(v), 8))
 		}
 	}
 	if event.Success {
@@ -286,8 +294,6 @@ func logSignEvent(event *Event) {
 		slog.Warn("audit", attrs...)
 	}
 }
-
-const maxDTagLogLen = 200
 
 func truncate(s string, n int) string {
 	if len(s) <= n {

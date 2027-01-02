@@ -502,9 +502,7 @@ func (conn *UpstreamConnection) SendRequest(ctx context.Context, method string, 
 	}
 
 	slog.Info("sent request to upstream",
-		"method", method,
 		"request_id", requestID,
-		"upstream", shorten.ID(conn.URI.SignerPubkey),
 	)
 
 	// Wait for response

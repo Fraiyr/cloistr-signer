@@ -50,6 +50,10 @@ func TestCache_MoveAndOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	mr.SetTTL("signer:sess:sealed", time.Hour)
+	lives := map[string]time.Duration{}
+	for _, id := range []string{"sealed", "readable", "none"} {
+		lives[id] = mr.TTL("signer:sess:" + id)
+	}
 	check := func(when string, e *crypto.Encryptor, sealed bool) {
 		t.Helper()
 		if e != nil {
@@ -63,8 +67,8 @@ func TestCache_MoveAndOpen(t *testing.T) {
 			if strings.Contains(raw(id), crypto.BoundPrefix) != (sealed && id == "sealed") {
 				t.Errorf("%s: %s is stored as %s", when, id, raw(id))
 			}
-			if ttl := mr.TTL("signer:sess:" + id); ttl <= 0 || ttl > time.Hour {
-				t.Errorf("%s: %s lives %v", when, id, ttl)
+			if ttl := mr.TTL("signer:sess:" + id); ttl <= 0 || ttl != lives[id] {
+				t.Errorf("%s: %s lives %v, had %v", when, id, ttl, lives[id])
 			}
 		}
 		if !strings.Contains(raw("sealed"), `"later":1`) {

@@ -96,6 +96,22 @@ func isVaultForbidden(err error) bool {
 	return strings.Contains(err.Error(), "status 403")
 }
 
+// passwordNeeded: a sign-in that lasts longer than its Vault token (31 days, see
+// vault.userTokenHardMax) goes on signing, but cannot open or store a key in
+// Vault. Not a 401: the sign-in itself is fine.
+const passwordNeeded = "you have been signed in for a long time, and this needs your password again: please sign out, sign in with your password, and try once more"
+
+// vaultTokenEnded answers a request that Vault refused because the sign-in's
+// token has ended, and reports whether it did. Any other err is the caller's.
+func (h *Handler) vaultTokenEnded(w http.ResponseWriter, err error, userID string) bool {
+	if !isVaultForbidden(err) {
+		return false
+	}
+	slog.Info("the sign-in's vault token has ended; asked for the password", "user_id", userID)
+	h.errorResponseCode(w, http.StatusConflict, "password_needed", passwordNeeded)
+	return true
+}
+
 // getUserSessionAwaitingVaultToken fetches a session, polling briefly if its
 // VaultToken is still empty. Used by the on-demand key-load path to bridge
 // the race between async-login's response and its background Vault userpass
@@ -832,6 +848,9 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	vaultEncryptor := h.getUserVaultEncryptor(r.Context(), claims)
 	if vaultEncryptor != nil {
 		encrypted, err := vaultEncryptor.Encrypt(privateKey)
+		if h.vaultTokenEnded(w, err, claims.UserID) {
+			return
+		}
 		if err != nil {
 			slog.Error("failed to encrypt private key with vault", "error", err, "user_id", claims.UserID)
 			h.errorResponse(w, http.StatusInternalServerError, "failed to encrypt key")
@@ -880,7 +899,7 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	// Register key with signer for immediate use
 	h.signer.RegisterKey(pubkey, privateKey)
 
-	slog.Info("created key", "name", req.Name, "pubkey", shorten.ID(pubkey))
+	slog.Info("created key", "pubkey", shorten.ID(pubkey))
 
 	h.jsonResponse(w, http.StatusCreated, KeyResponse{
 		ID:              key.ID,
@@ -948,6 +967,9 @@ func (h *Handler) handleCreateProxyKey(w http.ResponseWriter, r *http.Request, r
 	vaultEncryptor := h.getUserVaultEncryptor(r.Context(), claims)
 	if vaultEncryptor != nil {
 		encrypted, err := vaultEncryptor.Encrypt(localPrivateKey)
+		if h.vaultTokenEnded(w, err, claims.UserID) {
+			return
+		}
 		if err != nil {
 			slog.Error("failed to encrypt private key with vault", "error", err, "user_id", claims.UserID)
 			h.errorResponse(w, http.StatusInternalServerError, "failed to encrypt key")
@@ -998,7 +1020,6 @@ func (h *Handler) handleCreateProxyKey(w http.ResponseWriter, r *http.Request, r
 	h.signer.RegisterProxyKey(localPubkey, localPrivateKey, req.BunkerURI)
 
 	slog.Info("created proxy key",
-		"name", req.Name,
 		"local_pubkey", shorten.ID(localPubkey),
 		"upstream_pubkey", shorten.ID(uri.SignerPubkey),
 	)
@@ -1247,7 +1268,7 @@ func (h *Handler) handleSetPrimaryKey(w http.ResponseWriter, r *http.Request, id
 		h.reconcilePlatformIdentity(r.Context(), user)
 	}
 
-	slog.Info("primary key changed", "key_id", id, "pubkey", key.Pubkey, "owner", claims.UserID)
+	slog.Info("primary key changed", "key_id", id, "pubkey", shorten.ID(key.Pubkey), "owner", claims.UserID)
 	h.jsonResponse(w, http.StatusOK, map[string]any{
 		"id":         key.ID,
 		"pubkey":     key.Pubkey,
@@ -1666,7 +1687,7 @@ func (h *Handler) handleUpdatePermissionName(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	slog.Info("updated permission name", "key", keyID, "user", shorten.ID(pubkey), "name", req.CustomName)
+	slog.Info("updated permission name", "key", keyID, "user", shorten.ID(pubkey))
 	h.jsonResponse(w, http.StatusOK, map[string]string{"status": "updated"})
 }
 
@@ -1946,7 +1967,6 @@ func (h *Handler) handleApproveRequest(w http.ResponseWriter, r *http.Request, r
 	slog.Info("approved request",
 		"id", requestID,
 		"client", shorten.ID(pendingReq.ClientPubkey),
-		"method", pendingReq.Method,
 		"remember", input.Remember,
 	)
 
@@ -1983,7 +2003,6 @@ func (h *Handler) handleDenyRequest(w http.ResponseWriter, r *http.Request, requ
 	slog.Info("denied request",
 		"id", requestID,
 		"client", shorten.ID(pendingReq.ClientPubkey),
-		"method", pendingReq.Method,
 	)
 
 	h.jsonResponse(w, http.StatusOK, map[string]string{
@@ -2312,10 +2331,10 @@ func (h *Handler) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 		signingPubkey = primaryKey.Pubkey
 	}
 	if signingPubkey != "" {
-		slog.Info("user registered", "username", req.Username, "user_id", userID,
+		slog.Info("user registered", "user_id", userID,
 			"signing_pubkey", shorten.ID(signingPubkey), "derived_pubkey", shorten.ID(user.Pubkey))
 	} else {
-		slog.Info("user registered", "username", req.Username, "user_id", userID,
+		slog.Info("user registered", "user_id", userID,
 			"derived_pubkey", shorten.ID(user.Pubkey), "signing_pubkey", "none")
 	}
 
@@ -2568,7 +2587,7 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 	}(user.ID)
 
 	// Logged by lt.Finish once the response is written, with duration_ms.
-	lt.Succeed("username", req.Username, "user_id", user.ID)
+	lt.Succeed("user_id", user.ID)
 
 	// Set parent-domain session cookie so other *.cloistr.xyz subdomains share
 	// the auth session (cross-subdomain SSO, unified-auth-design §5).
@@ -3153,7 +3172,7 @@ func (h *Handler) handleUserChangePassword(w http.ResponseWriter, r *http.Reques
 		http.SetCookie(w, clearSplitHalfCookie())
 	}
 
-	slog.Info("password changed", "username", user.Username, "user_id", user.ID, "keys_rewrapped", rewrapped,
+	slog.Info("password changed", "user_id", user.ID, "keys_rewrapped", rewrapped,
 		"sessions_ended", ended, "seals_dropped", dropped, "resealed", stay != nil)
 
 	if endErr != nil {
@@ -3389,7 +3408,7 @@ func (h *Handler) handleMFAVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slog.Info("MFA enabled", "username", user.Username, "user_id", user.ID)
+	slog.Info("MFA enabled", "user_id", user.ID)
 
 	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "MFA enabled successfully"})
 }
@@ -3447,7 +3466,7 @@ func (h *Handler) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slog.Info("MFA disabled", "username", user.Username, "user_id", user.ID)
+	slog.Info("MFA disabled", "user_id", user.ID)
 
 	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "MFA disabled successfully"})
 }
@@ -4066,6 +4085,15 @@ func (h *Handler) StartUserTokenRenewal(ctx context.Context) {
 	}
 }
 
+// endedSessions is a store that keeps an ended session until its Vault token is
+// taken care of. Stores without it delete ended sessions themselves; their tokens
+// end a day later, for want of renewal.
+type endedSessions interface {
+	// TakeEndedUserSessions removes the user's sessions that ran out and returns
+	// them. Each is returned to one caller only.
+	TakeEndedUserSessions(ctx context.Context, userID string) ([]*storage.UserSession, error)
+}
+
 // refreshUserVaultTokens migrates userpass roles to periodic tokens and renews
 // the Vault token on every live session. Safe to call repeatedly: the migration
 // short-circuits once a role is already periodic, and renewing a healthy token
@@ -4086,7 +4114,7 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 		return
 	}
 
-	var migrated, renewed, expired, refusedEarly, failed, skippedDead int32
+	var migrated, renewed, expired, refusedEarly, failed, skippedDead, endedCount int32
 	sem := make(chan struct{}, h.vaultRefreshConcurrency())
 	var wg sync.WaitGroup
 	for _, user := range users {
@@ -4099,12 +4127,22 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 
 			// Migrate the role first so the NEXT token this user is issued is
 			// periodic. Existing tokens keep the ceiling they were minted with.
-			changed, err := h.vaultClient.EnsureUserpassPeriodic(ctx, user.ID)
+			changed, err := h.vaultClient.EnsureUserpassTokenLife(ctx, user.ID)
 			if err != nil {
-				slog.Warn("userpass periodic migration failed", "user_id", user.ID, "error", err)
+				slog.Warn("userpass token life migration failed", "user_id", user.ID, "error", err)
 			} else if changed {
 				atomic.AddInt32(&migrated, 1)
-				slog.Info("userpass role migrated to periodic token", "user_id", user.ID)
+				slog.Info("userpass role migrated to the current token life", "user_id", user.ID)
+			}
+
+			// A sign-in that ran out takes its token with it; nobody else would.
+			if ended, ok := h.storage.(endedSessions); ok {
+				over, err := ended.TakeEndedUserSessions(ctx, user.ID)
+				if err != nil {
+					slog.Warn("could not collect ended sign-ins", "user_id", user.ID, "error", err)
+				}
+				atomic.AddInt32(&endedCount, int32(len(over)))
+				h.revokeVaultTokens(ctx, over)
 			}
 
 			// ListUserSessions already excludes expired sessions, so no Vault
@@ -4174,6 +4212,7 @@ func (h *Handler) refreshUserVaultTokens(ctx context.Context) {
 		"refused_early", refusedEarly,
 		"renew_failures", failed,
 		"skipped_dead", skippedDead,
+		"ended_sign_ins", endedCount,
 	)
 }
 
@@ -4870,7 +4909,6 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("nostrconnect established",
-		"app", appName,
 		"client", shorten.ID(clientPubkey),
 		"key", req.KeyID,
 		"relay", relay,
@@ -5170,7 +5208,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		slog.Info("nostrconnect auto-approved (prior consent)",
-			"app", appName, "client", shorten.ID(clientPubkey), "key", req.KeyID)
+			"client", shorten.ID(clientPubkey), "key", req.KeyID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			Success:      true,
 			AppName:      appName,
@@ -5186,7 +5224,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		slog.Info("nostrconnect approved with first-time consent",
-			"app", appName, "client", shorten.ID(clientPubkey), "key", req.KeyID)
+			"client", shorten.ID(clientPubkey), "key", req.KeyID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			Success:      true,
 			AppName:      appName,
@@ -5200,7 +5238,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		// require explicit approval for new app connections. Ask the client to
 		// show a consent prompt, then re-POST with consent=true.
 		slog.Info("nostrconnect consent required (key requires approval)",
-			"app", appName, "client", shorten.ID(clientPubkey), "user", claims.UserID)
+			"client", shorten.ID(clientPubkey), "user", claims.UserID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			ConsentRequired: true,
 			AppID:           clientPubkey,
@@ -5218,7 +5256,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		slog.Info("nostrconnect auto-approved (opt-out default)",
-			"app", appName, "client", shorten.ID(clientPubkey), "key", req.KeyID)
+			"client", shorten.ID(clientPubkey), "key", req.KeyID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			Success:      true,
 			AppName:      appName,
@@ -5704,8 +5742,7 @@ func (h *Handler) handleCreateFrostKey(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("created FROST key",
 		"id", result.FrostKey.ID,
-		"name", result.FrostKey.Name,
-		"pubkey", result.FrostKey.Pubkey,
+		"pubkey", shorten.ID(result.FrostKey.Pubkey),
 		"threshold", result.FrostKey.Threshold,
 		"total_shares", result.FrostKey.TotalShares,
 	)
