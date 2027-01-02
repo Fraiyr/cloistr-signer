@@ -62,13 +62,17 @@ func TestReconnect_AReplyInTheGapDoesNotDeafenTheKey(t *testing.T) {
 	}
 	within(t, 8*time.Second, "listening again", func() bool { return r.Subs() == 1 })
 	r.Broadcast(signedAt(t, "request", 0))
-	select {
-	case s := <-got:
-		if s != "request" {
-			t.Errorf("heard %q", s)
+	late := time.After(2 * time.Second)
+	for {
+		select {
+		case s := <-got:
+			if s == "request" {
+				return
+			}
+			// The key may be back in time to hear the reply too.
+		case <-late:
+			t.Fatal("the key does not hear the request")
 		}
-	case <-time.After(2 * time.Second):
-		t.Error("the key hears nothing")
 	}
 }
 
