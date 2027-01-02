@@ -30,6 +30,8 @@ type Relay struct {
 	conns    map[*conn]struct{}
 	down     bool
 	refuse   string
+	refuseEv string
+	events   int
 	dials    int
 }
 
@@ -90,6 +92,21 @@ func (r *Relay) Refuse(reason string) {
 	for _, s := range ended {
 		s.conn.send(&nostr.ClosedEnvelope{SubscriptionID: s.id, Reason: reason})
 	}
+}
+
+// RefuseEvents answers every event with an OK false that gives the reason, until it
+// is called with "".
+func (r *Relay) RefuseEvents(reason string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refuseEv = reason
+}
+
+// Events is how many events were sent to the relay.
+func (r *Relay) Events() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.events
 }
 
 // Conns is how many connections are open.
@@ -176,6 +193,14 @@ func (r *Relay) serve(w http.ResponseWriter, req *http.Request) {
 			r.mu.Unlock()
 		case *nostr.EventEnvelope:
 			ev := env.Event
+			r.mu.Lock()
+			r.events++
+			reason := r.refuseEv
+			r.mu.Unlock()
+			if reason != "" {
+				c.send(&nostr.OKEnvelope{EventID: ev.ID, OK: false, Reason: reason})
+				continue
+			}
 			c.send(&nostr.OKEnvelope{EventID: ev.ID, OK: true})
 			r.Broadcast(&ev)
 		}

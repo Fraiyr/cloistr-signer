@@ -603,7 +603,9 @@ func (h *Handler) handleReady(w http.ResponseWriter, r *http.Request) {
 	}
 	status := h.signer.GetStatus()
 	relays := status["connected_relays"].([]string)
-	if len(relays) == 0 {
+	// Once a relay was reached, one that goes away does not take the pod out: that
+	// would hit every pod at once, and sign-in and the pages do not need the relay.
+	if reached, _ := status["relays_reached"].(bool); len(relays) == 0 && !reached {
 		h.jsonResponse(w, http.StatusServiceUnavailable, HealthResponse{
 			Status:    "not ready - no relay connections",
 			Timestamp: time.Now().UTC().Format(time.RFC3339),

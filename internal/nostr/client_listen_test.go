@@ -2,13 +2,16 @@ package nostr
 
 import (
 	"context"
+	"net"
 	"strconv"
 	"testing"
 	"time"
 
 	nostr "github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip04"
+	dto "github.com/prometheus/client_model/go"
 
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/testrelay"
 )
 
@@ -103,7 +106,7 @@ func TestClient_ARefusalOpensNoFurtherConnection(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		keepListening(ctx, r.URL(), func() error { return c.listenOnce(ctx, r.URL(), requests, func(*nostr.Event, string) {}) })
+		keepTrying(ctx, r.URL(), func() error { return c.listenOnce(ctx, r.URL(), requests, func(*nostr.Event, string) {}) })
 	}()
 	defer func() { stop(); <-done; c.Disconnect() }()
 	within(t, 5*time.Second, "the subscription", func() bool { return r.Subs() == 1 })
@@ -186,5 +189,61 @@ func TestRecentIDs(t *testing.T) {
 	}
 	if n := len(r.now) + len(r.old); n > 2*recentIDsKept {
 		t.Errorf("%d IDs are kept", n)
+	}
+}
+
+// While the relay is away nothing says "connected", and the client is back by
+// itself, also when nobody listens.
+func TestClient_SaysWhatIsConnected(t *testing.T) {
+	r := testrelay.New(t)
+	c := NewClient([]string{r.URL()})
+	if c.Reached() {
+		t.Error("reached before the first connection")
+	}
+	if err := c.Connect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Disconnect)
+	shown := func(n int) func() bool {
+		return func() bool {
+			var m dto.Metric
+			_ = metrics.ActiveRelayConnections.Write(&m)
+			return len(c.GetConnectedRelays()) == n && m.GetGauge().GetValue() == float64(n)
+		}
+	}
+	within(t, time.Second, "one connection", shown(1))
+	r.Down(true)
+	within(t, 2*time.Second, "no connection", shown(0))
+	if !c.Reached() {
+		t.Error("forgot that the relay was reached")
+	}
+	r.Down(false)
+	within(t, 10*time.Second, "one connection again", shown(1))
+	if err := c.Publish(t.Context(), signedAt(t, "x", 0)); err != nil || r.Events() != 1 {
+		t.Errorf("publishing after the outage: %v, %d events", err, r.Events())
+	}
+}
+
+// A relay that takes the connection and then says nothing holds up its own
+// listeners only.
+func TestClient_ASilentRelayHoldsUpNobodyElse(t *testing.T) {
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	r := testrelay.New(t)
+	c := NewClient([]string{"ws://" + silent.Addr().String(), r.URL()})
+	t.Cleanup(c.Disconnect)
+	listener(t.Context(), c)
+	took := within(t, 20*time.Second, "listening on the other", func() bool { return r.Subs() == 1 })
+	for range 2 {
+		r.Down(true)
+		within(t, 2*time.Second, "the cut", func() bool { return r.Subs() == 0 })
+		r.Down(false)
+		took = max(took, within(t, 20*time.Second, "listening again", func() bool { return r.Subs() == 1 }))
+	}
+	if took > 5*time.Second {
+		t.Errorf("it took up to %v", took)
 	}
 }

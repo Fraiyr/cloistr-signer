@@ -11,7 +11,6 @@ import (
 
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip13"
-	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/relayaddr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
@@ -147,10 +146,6 @@ func (c *KeyRelayClient) Connect(ctx context.Context) {
 		slog.Debug("per-key relay connected", "pubkey", shorten.ID(c.pubkey), "relay_host", url)
 		// Don't proactively auth - will auth reactively when publish fails with auth-required
 	}
-
-	c.mu.RLock()
-	metrics.SetRelayConnections(len(c.relays))
-	c.mu.RUnlock()
 }
 
 // storeRelay records a freshly dialed connection and returns the one to use.

@@ -2633,12 +2633,15 @@ func (s *Signer) IsReady() bool {
 // GetStatus returns the current signer status
 func (s *Signer) GetStatus() map[string]interface{} {
 	var connectedRelays []string
+	reached := false
 	if s.relayClient != nil {
+		reached = s.relayClient.Reached()
 		connectedRelays = s.config.MapRelaysToPublic(s.relayClient.GetConnectedRelays())
 	}
 	return map[string]interface{}{
 		"keys_loaded":      s.loadedKeyCount(),
 		"connected_relays": connectedRelays,
+		"relays_reached":   reached,
 	}
 }
 

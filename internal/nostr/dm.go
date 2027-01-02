@@ -217,7 +217,7 @@ func dmEventHandler(pubkey, privateKey string, handler DMHandler) func(*nostr.Ev
 func (c *Client) subscribeDMsWithAuth(ctx context.Context, privateKey string, filters nostr.Filters, handler func(*nostr.Event, string)) {
 	for _, url := range c.relayURLs {
 		filters := filters // the next try asks only for what this one missed
-		go keepListening(ctx, url, func() error {
+		go keepTrying(ctx, url, func() error {
 			relay, err := c.liveRelay(ctx, url)
 			if err != nil {
 				return err

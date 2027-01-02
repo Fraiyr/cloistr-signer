@@ -27,9 +27,12 @@ type Client struct {
 	publicURLMappings map[string]string // internal URL -> public URL for NIP-42 auth
 	mu                sync.RWMutex
 
-	// dialMu lets one listener at a time reopen a connection; the others then use it.
-	dialMu sync.Mutex
-	closed bool // set by Disconnect: listeners do not dial again
+	// dialing holds one lock per address: one caller at a time reopens a connection,
+	// the others then use it. A relay that does not answer holds up only its own.
+	dialing map[string]*sync.Mutex
+	closed  bool   // set by Disconnect: nothing dials again
+	reached bool   // a relay was connected once
+	stop    func() // ends what Connect started
 }
 
 // NewClient creates a new relay client
@@ -37,6 +40,7 @@ func NewClient(relayURLs []string) *Client {
 	return &Client{
 		relayURLs: relayURLs,
 		relays:    make(map[string]*nostr.Relay),
+		dialing:   make(map[string]*sync.Mutex),
 	}
 }
 
@@ -91,31 +95,67 @@ func (c *Client) DialURL(relayURL string) string {
 	return c.internalURLFor(relayURL)
 }
 
-// Connect establishes connections to all configured relays
+// Connect opens a connection to every configured relay, and keeps opening it again
+// when it is lost until ctx ends or Disconnect is called.
 func (c *Client) Connect(ctx context.Context) error {
+	ctx, stop := context.WithCancel(ctx)
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.closed = false
+	if c.stop != nil {
+		c.stop()
+	}
+	c.closed, c.stop = false, stop
+	c.mu.Unlock()
 
+	// Not authenticated here: NIP-42 has the relay send a challenge first. That
+	// happens when an operation fails with auth-required.
 	for _, url := range c.relayURLs {
-		relay, err := relayConnect(ctx, url)
-		if err != nil {
+		if _, err := c.liveRelay(ctx, url); err != nil {
 			slog.Warn("failed to connect to relay", "relay_host", url, "error", err)
-			continue
 		}
-		c.relays[url] = relay
-		metrics.SetRelayConnections(len(c.relays))
-		slog.Info("connected to relay", "relay_host", url)
-		// Don't proactively authenticate - NIP-42 requires the relay to send
-		// an AUTH challenge first. We'll auth reactively when operations fail
-		// with auth-required errors or when the relay sends a challenge.
+		go keepTrying(ctx, url, func() error {
+			relay, err := c.liveRelay(ctx, url)
+			if err != nil {
+				return err
+			}
+			select {
+			case <-relay.Context().Done():
+				c.countConnections()
+				return errors.New("connection lost")
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
 	}
 
-	if len(c.relays) == 0 {
+	if len(c.GetConnectedRelays()) == 0 {
 		slog.Warn("no relays connected")
 	}
-
 	return nil
+}
+
+// connected returns the addresses whose connection is up. c.mu is held.
+func (c *Client) connected() []string {
+	urls := make([]string, 0, len(c.relays))
+	for url, relay := range c.relays {
+		if relay.IsConnected() {
+			urls = append(urls, url)
+		}
+	}
+	return urls
+}
+
+func (c *Client) countConnections() {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	metrics.SetRelayConnections(len(c.connected()))
+}
+
+// Reached reports whether any relay was connected since the start, also when it is
+// away right now.
+func (c *Client) Reached() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.reached
 }
 
 // authenticateRelay performs NIP-42 authentication with a relay using the client's auth key
@@ -171,6 +211,10 @@ func (c *Client) Disconnect() {
 	}
 	c.relays = make(map[string]*nostr.Relay)
 	c.closed = true
+	if c.stop != nil {
+		c.stop()
+	}
+	metrics.SetRelayConnections(0)
 }
 
 // Publish publishes an event to all connected relays
@@ -545,32 +589,32 @@ func (c *Client) SubscribeWithReconnect(ctx context.Context, filters nostr.Filte
 // connection whatever became of the others.
 func (c *Client) SubscribeWithRelayInfoReconnect(ctx context.Context, filters nostr.Filters, handler func(*nostr.Event, string)) {
 	for _, url := range c.relayURLs {
-		go keepListening(ctx, url, func() error { return c.listenOnce(ctx, url, filters, handler) })
+		go keepTrying(ctx, url, func() error { return c.listenOnce(ctx, url, filters, handler) })
 	}
 	<-ctx.Done()
 }
 
-// How long a listener waits before it tries again; doubled at each try in a row.
-// A subscription that lasted longer than the longest wait starts over.
+// How long to wait before trying a relay again; doubled at each try in a row. A
+// connection or subscription that lasted longer than the longest wait starts over.
 var (
 	listenRetryFirst = time.Second
 	listenRetryMax   = 30 * time.Second
 )
 
-// keepListening calls listen, which returns when a subscription has ended, until
-// ctx ends.
-func keepListening(ctx context.Context, url string, listen func() error) {
+// keepTrying calls use, which returns when a connection or subscription has ended,
+// until ctx ends.
+func keepTrying(ctx context.Context, url string, use func() error) {
 	wait := listenRetryFirst
 	for {
 		start := time.Now()
-		err := listen()
+		err := use()
 		if ctx.Err() != nil {
 			return
 		}
 		if time.Since(start) > listenRetryMax {
 			wait = listenRetryFirst
 		}
-		slog.Warn("not listening on relay, will try again", "relay_host", url, "wait_ms", wait.Milliseconds(), "error", err)
+		slog.Warn("relay connection or subscription lost, will try again", "relay_host", url, "wait_ms", wait.Milliseconds(), "error", err)
 		// Spread, so that replicas and listeners do not all come back at once.
 		t := time.NewTimer(wait/2 + rand.N(wait))
 		select {
@@ -612,8 +656,15 @@ func (c *Client) listenOnce(ctx context.Context, url string, filters nostr.Filte
 
 // liveRelay returns the shared connection to url, and opens it again if it is gone.
 func (c *Client) liveRelay(ctx context.Context, url string) (*nostr.Relay, error) {
-	c.dialMu.Lock()
-	defer c.dialMu.Unlock()
+	c.mu.Lock()
+	lock := c.dialing[url]
+	if lock == nil {
+		lock = new(sync.Mutex)
+		c.dialing[url] = lock
+	}
+	c.mu.Unlock()
+	lock.Lock()
+	defer lock.Unlock()
 
 	c.mu.RLock()
 	old, closed := c.relays[url], c.closed
@@ -640,19 +691,15 @@ func (c *Client) liveRelay(ctx context.Context, url string) (*nostr.Relay, error
 		_ = old.Close()
 	}
 	c.relays[url] = relay
-	metrics.SetRelayConnections(len(c.relays))
-	slog.Info("reconnected to relay", "relay_host", url)
+	c.reached = true
+	metrics.SetRelayConnections(len(c.connected()))
+	slog.Info("connected to relay", "relay_host", url)
 	return relay, nil
 }
 
-// GetConnectedRelays returns the list of currently connected relay URLs
+// GetConnectedRelays returns the relays that are connected right now.
 func (c *Client) GetConnectedRelays() []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-
-	urls := make([]string, 0, len(c.relays))
-	for url := range c.relays {
-		urls = append(urls, url)
-	}
-	return urls
+	return c.connected()
 }
