@@ -906,7 +906,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 		result, err := s.handleRequest(ctx, targetPubkey, privateKey, clientPubkey, request, perm)
 		if err != nil {
 			slog.Error("request handling failed", "error", err)
-			s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, err.Error(), useNIP44)
+			s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, proxy.ClientText(err), useNIP44)
 			return
 		}
 
@@ -956,7 +956,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 		result, err := s.handleRequest(ctx, targetPubkey, privateKey, clientPubkey, request, fullPerm)
 		if err != nil {
 			slog.Error("request handling failed", "error", err)
-			s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, err.Error(), useNIP44)
+			s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, proxy.ClientText(err), useNIP44)
 			return
 		}
 		// Update last used timestamp (async)
@@ -1040,7 +1040,7 @@ func (s *Signer) handlePendingApproval(ctx context.Context, targetPubkey, privat
 	result, err := s.handleRequest(ctx, targetPubkey, privateKey, clientPubkey, request, permToUse)
 	if err != nil {
 		slog.Error("request handling failed after approval", "error", err)
-		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, err.Error(), useNIP44)
+		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, proxy.ClientText(err), useNIP44)
 		return
 	}
 

@@ -509,7 +509,7 @@ func (conn *UpstreamConnection) SendRequest(ctx context.Context, method string, 
 	select {
 	case response := <-pending.respChan:
 		if response.Error != "" {
-			return nil, fmt.Errorf("upstream error: %s", response.Error)
+			return nil, &upstreamError{text: response.Error}
 		}
 		return response, nil
 	case <-time.After(timeout):
