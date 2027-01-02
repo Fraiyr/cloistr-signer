@@ -339,6 +339,7 @@ func (ps *PostgresStorage) migrate() error {
 	ALTER TABLE signer_web_sessions ADD COLUMN IF NOT EXISTS vault_token_lease_end TIMESTAMPTZ;
 	-- When the user last signed out everywhere; every replica reads it.
 	ALTER TABLE signer_web_accounts ADD COLUMN IF NOT EXISTS signed_out_at TIMESTAMPTZ;
+	ALTER TABLE signer_web_accounts ADD COLUMN IF NOT EXISTS mfa_last_step BIGINT NOT NULL DEFAULT 0;
 	-- The web sign-in a grant belongs to, and the page it was approved on.
 	ALTER TABLE signer_permissions ADD COLUMN IF NOT EXISTS session_id TEXT NOT NULL DEFAULT '';
 	ALTER TABLE signer_permissions ADD COLUMN IF NOT EXISTS approved_from TEXT NOT NULL DEFAULT '';
@@ -1796,6 +1797,20 @@ func (ps *PostgresStorage) DeleteUser(ctx context.Context, id string) error {
 func (ps *PostgresStorage) CheckDeleteUser(ctx context.Context, id string) error {
 	_, err := deleteUserTx(ctx, ps.db, id, "$1", "signer_sessions", false)
 	return err
+}
+
+func (ps *PostgresStorage) UseMFAStep(ctx context.Context, userID string, step int64) (bool, error) {
+	return useMFAStep(ctx, ps.db, `UPDATE signer_web_accounts SET mfa_last_step = $2 WHERE id = $1 AND mfa_last_step < $2`, userID, step)
+}
+
+// useMFAStep checks and records in one statement, so of two at once one matches no row.
+func useMFAStep(ctx context.Context, db *sql.DB, update, userID string, step int64) (bool, error) {
+	result, err := db.ExecContext(ctx, update, userID, step)
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	return rows == 1, err
 }
 
 func (ps *PostgresStorage) ConsumeBackupCode(ctx context.Context, userID, hashedCode string) (bool, error) {

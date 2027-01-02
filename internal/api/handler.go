@@ -39,6 +39,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip19"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/authguard"
 )
 
 // Handler manages HTTP API endpoints
@@ -2431,9 +2432,14 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// A valid TOTP code, or a backup code (consumed on use).
-		mfaOK := guard.CheckMFA(r.Context(), user, req.MFACode)
+		mfaErr := guard.CheckMFA(r.Context(), user, req.MFACode)
 		lt.Step("mfa")
-		if !mfaOK {
+		if errors.Is(mfaErr, authguard.ErrCodeUsed) {
+			lt.Fail("mfa_used")
+			h.codeUsed(w)
+			return
+		}
+		if mfaErr != nil {
 			lt.Fail("mfa")
 			attempt.Fail(r.Context(), user, "mfa")
 			h.errorResponse(w, http.StatusUnauthorized, "invalid MFA code")
@@ -3397,7 +3403,10 @@ func (h *Handler) handleMFAVerify(w http.ResponseWriter, r *http.Request) {
 	defer attempt.End(r.Context())
 
 	// Validate the code
-	if !auth.ValidateMFACode(user.MFASecret, req.Code) {
+	if err := h.authGuard().CheckTOTP(r.Context(), user, req.Code); errors.Is(err, authguard.ErrCodeUsed) {
+		h.codeUsed(w)
+		return
+	} else if err != nil {
 		attempt.Wrong()
 		h.errorResponse(w, http.StatusUnauthorized, "invalid MFA code")
 		return
@@ -3452,7 +3461,10 @@ func (h *Handler) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 	defer attempt.End(r.Context())
 
 	// Require current MFA code to disable
-	if !auth.ValidateMFACode(user.MFASecret, req.Code) {
+	if err := h.authGuard().CheckTOTP(r.Context(), user, req.Code); errors.Is(err, authguard.ErrCodeUsed) {
+		h.codeUsed(w)
+		return
+	} else if err != nil {
 		attempt.Wrong()
 		h.errorResponse(w, http.StatusUnauthorized, "invalid MFA code")
 		return

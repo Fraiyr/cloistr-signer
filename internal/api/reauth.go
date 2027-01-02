@@ -1,10 +1,12 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/authguard"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -41,7 +43,10 @@ func (h *Handler) reauthenticate(w http.ResponseWriter, r *http.Request, userID,
 			h.errorResponseCode(w, http.StatusUnauthorized, "mfa_required", "MFA code required")
 			return nil, false
 		}
-		if !guard.CheckMFA(r.Context(), user, mfaCode) {
+		if err := guard.CheckMFA(r.Context(), user, mfaCode); errors.Is(err, authguard.ErrCodeUsed) {
+			h.codeUsed(w)
+			return nil, false
+		} else if err != nil {
 			attempt.Fail(r.Context(), user, "mfa")
 			h.errorResponse(w, http.StatusUnauthorized, "invalid MFA code")
 			return nil, false
@@ -52,4 +57,9 @@ func (h *Handler) reauthenticate(w http.ResponseWriter, r *http.Request, userID,
 		return nil, false
 	}
 	return user, true
+}
+
+// codeUsed answers a two-factor code that was right and is used up.
+func (h *Handler) codeUsed(w http.ResponseWriter) {
+	h.errorResponseCode(w, http.StatusUnauthorized, "mfa_code_used", authguard.CodeUsedMessage)
 }

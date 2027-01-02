@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
 	"golang.org/x/crypto/bcrypt"
 
@@ -194,14 +195,28 @@ func GenerateMFASecret(issuer, username string) (string, string, error) {
 	return key.Secret(), key.URL(), nil
 }
 
-// ValidateMFACode validates a TOTP code against a secret
-func ValidateMFACode(secret, code string) bool {
+// mfaPeriod is the length of a TOTP time step in seconds.
+const mfaPeriod = 30
+
+// MFACodeStep returns the time step a TOTP code belongs to, when it is valid for
+// secret at t: of this step, the one before or the one after. A code stays valid for
+// its whole step, so whoever accepts one records the step (Storage.UseMFAStep).
+func MFACodeStep(secret, code string, t time.Time) (int64, bool) {
 	// An empty secret has codes anybody can compute, and a sealed one that could
 	// not be opened is no secret.
 	if secret == "" || crypto.IsBound(secret) {
-		return false
+		return 0, false
 	}
-	return totp.Validate(code, secret)
+	now := t.Unix() / mfaPeriod
+	for _, step := range []int64{now, now - 1, now + 1} {
+		ok, err := totp.ValidateCustom(code, secret, time.Unix(step*mfaPeriod, 0), totp.ValidateOpts{
+			Period: mfaPeriod, Skew: 0, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+		})
+		if err == nil && ok {
+			return step, true
+		}
+	}
+	return 0, false
 }
 
 // GenerateBackupCodes generates a set of backup codes

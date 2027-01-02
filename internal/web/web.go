@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"context"
 	"embed"
 	"encoding/json"
@@ -1026,9 +1027,14 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		mfaOK := guard.CheckMFA(r.Context(), user, req.MFACode)
+		mfaErr := guard.CheckMFA(r.Context(), user, req.MFACode)
 		lt.Step("mfa")
-		if !mfaOK {
+		if errors.Is(mfaErr, authguard.ErrCodeUsed) {
+			lt.Fail("mfa_used")
+			h.jsonError(w, http.StatusUnauthorized, authguard.CodeUsedMessage)
+			return
+		}
+		if mfaErr != nil {
 			lt.Fail("mfa")
 			attempt.Fail(r.Context(), user, "mfa")
 			h.jsonError(w, http.StatusUnauthorized, "Invalid MFA code")
