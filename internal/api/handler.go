@@ -2535,9 +2535,11 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 	if h.vaultClient != nil && h.config.Vault.Enabled {
 		go func(userID, username, password string) {
 			h.populateVaultTokenAsync(sessionID, userID, username, password)
-			// Vault-wrapped keys are loaded at the end of the call above.
+			// Vault-wrapped keys are loaded at the end of the call above. The other
+			// replicas are told before the sealing, which takes seconds.
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
+			h.publishLoadedKeys(ctx)
 			h.sealSessionKeys(ctx, userID, sessionID, stay)
 			h.relockIfSignedOut(ctx, userID)
 		}(user.ID, user.Username, req.Password)
@@ -2572,7 +2574,10 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 				slog.Info("migrated legacy server-held keys at login", "user_id", userID, "count", n)
 			}
 		})
-		step(func(ctx context.Context) { h.loadUserPassphraseKeys(ctx, userID, passphrase) })
+		step(func(ctx context.Context) {
+			h.loadUserPassphraseKeys(ctx, userID, passphrase)
+			h.publishLoadedKeys(ctx)
+		})
 		step(func(ctx context.Context) {
 			h.sealSessionKeys(ctx, userID, sessionID, stay)
 			h.relockIfSignedOut(ctx, userID)
@@ -3167,6 +3172,7 @@ func (h *Handler) handleUserChangePassword(w http.ResponseWriter, r *http.Reques
 			defer cancel()
 			h.loadUserPassphraseKeys(ctx, userID, passphrase)
 			h.loadUserVaultKeys(ctx, userID, vaultToken)
+			h.publishLoadedKeys(ctx)
 			h.sealSessionKeys(ctx, userID, sessionID, stay)
 			h.relockIfSignedOut(ctx, userID)
 			h.publishLoadedKeys(ctx)

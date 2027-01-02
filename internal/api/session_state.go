@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -73,8 +74,10 @@ func (h *Handler) handleSessionState(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	resp := SessionStateResponse{State: sessionStateLive}
+	var signedInAt time.Time
 	if claims.SessionID != "" {
 		if sess, err := h.storage.GetUserSession(ctx, claims.SessionID); err == nil {
+			signedInAt = sess.CreatedAt
 			resp.ExpiresAt = &sess.ExpiresAt
 		}
 	}
@@ -98,7 +101,7 @@ func (h *Handler) handleSessionState(w http.ResponseWriter, r *http.Request) {
 			h.ensureNostrConnectKeyLoaded(ctx, claims.SessionID, claims.UserID, key)
 		}
 	}
-	if !h.signer.IsKeyLoaded(pubkey) && !h.heldElsewhere(r, pubkey) {
+	if !h.signer.IsKeyLoaded(pubkey) && !h.heldElsewhere(ctx, pubkey, signedInAt) {
 		resp.State = sessionStateKeyLocked
 		resp.NeedsSplitHalf = h.sessionHasSplitSeal(r, claims.SessionID)
 	}
@@ -113,13 +116,26 @@ func (h *Handler) sessionGone(w http.ResponseWriter, reason string) {
 	})
 }
 
-// heldElsewhere: another replica has recorded that it holds pubkey.
-func (h *Handler) heldElsewhere(r *http.Request, pubkey string) bool {
+// heldElsewhere: another replica has recorded that it holds pubkey. Right after a
+// sign-in the replica that took it may still be opening the key: wait for that, as
+// this replica does for its own, or the person is told to sign in again for nothing.
+func (h *Handler) heldElsewhere(ctx context.Context, pubkey string, signedInAt time.Time) bool {
 	if h.forward == nil || h.forward.locator == nil {
 		return false
 	}
-	_, ok := h.forward.locator.Lookup(r.Context(), pubkey)
-	return ok
+	for {
+		if _, ok := h.forward.locator.Lookup(ctx, pubkey); ok {
+			return true
+		}
+		if h.now().Sub(signedInAt) >= keyUnlockWait {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 func (h *Handler) sessionHasSplitSeal(r *http.Request, sessionID string) bool {
