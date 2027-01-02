@@ -9,7 +9,7 @@ import (
 )
 
 // A Vault error response is read into the error message; an oversized one must
-// be capped (4 KiB) instead of being read whole into memory and into the log.
+// be capped instead of being read whole into memory and into the log.
 func TestVaultErrorBodyIsCapped(t *testing.T) {
 	huge := strings.Repeat("x", 1<<20)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -40,8 +40,8 @@ func TestVaultErrorBodyIsCapped(t *testing.T) {
 			t.Errorf("%s: want error on 500", name)
 			continue
 		}
-		if n := len(err.Error()); n > 4096+256 {
-			t.Errorf("%s: error message is %d bytes, want at most ~4096", name, n)
+		if n := len(err.Error()); n > maxVaultErrorBody+64 {
+			t.Errorf("%s: error message is %d bytes, want at most ~%d", name, n, maxVaultErrorBody)
 		}
 	}
 }

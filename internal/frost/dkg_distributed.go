@@ -752,7 +752,7 @@ func (d *DistributedDKG) handleDKGAbort(senderPubkey string, payload json.RawMes
 	state.Session.Error = abort.Reason
 	d.mu.Unlock()
 
-	slog.Warn("DKG aborted", "session_id", abort.SessionID, "reason", abort.Reason)
+	slog.Warn("DKG aborted", "session_id", abort.SessionID, "reason", shorten.Reason(abort.Reason))
 
 	if d.onSessionFailed != nil {
 		d.onSessionFailed(abort.SessionID, abort.Reason)

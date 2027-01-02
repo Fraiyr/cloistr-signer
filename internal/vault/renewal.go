@@ -88,11 +88,10 @@ func (c *Client) LookupSelfTTL(ctx context.Context) (time.Duration, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes := readVaultErrorBody(resp.Body)
 		if resp.StatusCode == http.StatusForbidden {
-			return 0, fmt.Errorf("%w (status %d): %s", ErrTokenInvalid, resp.StatusCode, string(bodyBytes))
+			return 0, fmt.Errorf("%w: %w", ErrTokenInvalid, answerError("vault error", resp))
 		}
-		return 0, fmt.Errorf("vault lookup error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return 0, answerError("vault lookup error", resp)
 	}
 
 	var result struct {

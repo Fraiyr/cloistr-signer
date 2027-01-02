@@ -531,7 +531,7 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 				slog.Warn("subscription closed (no reason)", "pubkey", shorten.ID(c.pubkey), "relay_host", url)
 				return
 			}
-			slog.Info("subscription CLOSED received", "pubkey", shorten.ID(c.pubkey), "relay_host", url, "reason", reason)
+			slog.Info("subscription CLOSED received", "pubkey", shorten.ID(c.pubkey), "relay_host", url, "reason", shorten.Reason(reason))
 
 			// Check if it's an auth-related rejection
 			reasonLower := strings.ToLower(reason)
