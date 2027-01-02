@@ -2,6 +2,7 @@ package nostr
 
 import (
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,4 +86,62 @@ func TestPublish_RetryingHoldsUpNobody(t *testing.T) {
 	}
 	r.RefuseEvents("")
 	<-done
+}
+
+// A relay that wants more work than it got gets an event with one nonce, not two.
+func TestPublish_MoreWorkIsMinedAnew(t *testing.T) {
+	sk := nostr.GeneratePrivateKey()
+	pk, _ := nostr.GetPublicKey(sk)
+	r := testrelay.New(t)
+	var mu sync.Mutex
+	most := 0
+	r.OnEvent(func(nth int, ev *nostr.Event) (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		n := 0
+		for _, tag := range ev.Tags {
+			if tag[0] == "nonce" {
+				n++
+			}
+		}
+		most = max(most, n)
+		// The third is the second again; only then is more work done.
+		if nth <= 3 {
+			return []string{"pow: 2 bits needed", "pow: 4 bits needed", "pow: 4 bits needed"}[nth-1], false
+		}
+		return "", false
+	})
+	ev := &nostr.Event{Kind: 1, Content: "x", CreatedAt: nostr.Now(), Tags: nostr.Tags{{"t", "a"}}}
+	if err := ev.Sign(sk); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewKeyRelayManager([]string{r.URL()}, nil).GetClient(t.Context(), pk, sk, nil).PublishToRelay(t.Context(), r.URL(), ev); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if most != 1 {
+		t.Errorf("an event had %d nonce tags, want 1", most)
+	}
+}
+
+// A relay that never answers holds up the event for no other relay.
+func TestPublish_ASilentRelayHoldsUpNoOther(t *testing.T) {
+	silent, good := testrelay.New(t), testrelay.New(t)
+	release := make(chan struct{})
+	silent.OnEvent(func(int, *nostr.Event) (string, bool) { <-release; return "", true })
+	c := NewClient([]string{silent.URL(), good.URL()})
+	if err := c.Connect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Disconnect)
+	for _, publish := range []func(*nostr.Event) error{
+		func(ev *nostr.Event) error { return c.Publish(t.Context(), ev) },
+		func(ev *nostr.Event) error { return c.PublishWithAdaptivePow(t.Context(), ev, "") },
+	} {
+		before := good.Events()
+		go func() { _ = publish(signedAt(t, "x", 0)) }()
+		within(t, 2*time.Second, "the event at the other relay", func() bool { return good.Events() == before+1 })
+	}
+	close(release)
 }

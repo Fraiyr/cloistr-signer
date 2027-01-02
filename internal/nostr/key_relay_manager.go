@@ -397,7 +397,7 @@ func (c *KeyRelayClient) mineAndSignPow(ctx context.Context, event *nostr.Event,
 		Kind:      event.Kind,
 		Content:   event.Content,
 		CreatedAt: nostr.Timestamp(time.Now().Unix()),
-		Tags:      event.Tags,
+		Tags:      withoutNonce(event.Tags),
 		PubKey:    event.PubKey,
 	}
 

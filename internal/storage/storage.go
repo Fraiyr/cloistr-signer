@@ -343,6 +343,10 @@ type UserSession struct {
 	// VaultTokenDeadAt is set once Vault refuses the token after its lease
 	// ended, so later refresh passes skip it.
 	VaultTokenDeadAt *time.Time `json:"vault_token_dead_at,omitempty"`
+	// OpensKey: a password sign-in, which opens the account's keys on the replica that
+	// took it. A passkey or a wallet opens none. Kept in the session cache only: the
+	// database has no column for it, and only replicas that share the cache need it.
+	OpensKey bool `json:"-"`
 }
 
 // SessionSeal is a sealed copy of a decrypted user key, kept so any replica can

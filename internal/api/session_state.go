@@ -74,10 +74,12 @@ func (h *Handler) handleSessionState(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	resp := SessionStateResponse{State: sessionStateLive}
-	var signedInAt time.Time
+	var openedUntil time.Time // a password sign-in may still be opening the key
 	if claims.SessionID != "" {
 		if sess, err := h.storage.GetUserSession(ctx, claims.SessionID); err == nil {
-			signedInAt = sess.CreatedAt
+			if sess.OpensKey {
+				openedUntil = sess.CreatedAt.Add(keyUnlockWait)
+			}
 			resp.ExpiresAt = &sess.ExpiresAt
 		}
 	}
@@ -101,7 +103,7 @@ func (h *Handler) handleSessionState(w http.ResponseWriter, r *http.Request) {
 			h.ensureNostrConnectKeyLoaded(ctx, claims.SessionID, claims.UserID, key)
 		}
 	}
-	if !h.signer.IsKeyLoaded(pubkey) && !h.heldElsewhere(ctx, pubkey, signedInAt) {
+	if !h.signer.IsKeyLoaded(pubkey) && !h.heldElsewhere(ctx, pubkey, openedUntil) {
 		resp.State = sessionStateKeyLocked
 		resp.NeedsSplitHalf = h.sessionHasSplitSeal(r, claims.SessionID)
 	}
@@ -117,9 +119,10 @@ func (h *Handler) sessionGone(w http.ResponseWriter, reason string) {
 }
 
 // heldElsewhere: another replica has recorded that it holds pubkey. Right after a
-// sign-in the replica that took it may still be opening the key: wait for that, as
-// this replica does for its own, or the person is told to sign in again for nothing.
-func (h *Handler) heldElsewhere(ctx context.Context, pubkey string, signedInAt time.Time) bool {
+// password sign-in the replica that took it may still be opening the key: wait for
+// that, as this replica does for its own, or the person is told to sign in again for
+// nothing. Other sign-ins open no key, so there is nothing to wait for.
+func (h *Handler) heldElsewhere(ctx context.Context, pubkey string, openedUntil time.Time) bool {
 	if h.forward == nil || h.forward.locator == nil {
 		return false
 	}
@@ -127,7 +130,7 @@ func (h *Handler) heldElsewhere(ctx context.Context, pubkey string, signedInAt t
 		if _, ok := h.forward.locator.Lookup(ctx, pubkey); ok {
 			return true
 		}
-		if h.now().Sub(signedInAt) >= keyUnlockWait {
+		if !h.now().Before(openedUntil) {
 			return false
 		}
 		select {

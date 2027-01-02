@@ -43,8 +43,8 @@ func (h *Handler) reauthenticate(w http.ResponseWriter, r *http.Request, userID,
 			h.errorResponseCode(w, http.StatusUnauthorized, "mfa_required", "MFA code required")
 			return nil, false
 		}
-		if err := guard.CheckMFA(r.Context(), user, mfaCode); errors.Is(err, authguard.ErrCodeUsed) {
-			h.codeUsed(w)
+		if err := guard.CheckMFA(r.Context(), user, mfaCode); err != nil && !authguard.CodeCounts(err) {
+			h.codeNotCounted(w, err)
 			return nil, false
 		} else if err != nil {
 			attempt.Fail(r.Context(), user, "mfa")
@@ -59,7 +59,12 @@ func (h *Handler) reauthenticate(w http.ResponseWriter, r *http.Request, userID,
 	return user, true
 }
 
-// codeUsed answers a two-factor code that was right and is used up.
-func (h *Handler) codeUsed(w http.ResponseWriter) {
+// codeNotCounted answers a two-factor code that was refused and is no failed attempt.
+func (h *Handler) codeNotCounted(w http.ResponseWriter, err error) {
+	if errors.Is(err, authguard.ErrCodeUnchecked) {
+		w.Header().Set("Retry-After", "5")
+		h.errorResponseCode(w, http.StatusServiceUnavailable, "mfa_unavailable", authguard.CodeUncheckedMessage)
+		return
+	}
 	h.errorResponseCode(w, http.StatusUnauthorized, "mfa_code_used", authguard.CodeUsedMessage)
 }

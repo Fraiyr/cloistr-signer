@@ -180,6 +180,7 @@ type sessionRecord struct {
 	CreatedAt            time.Time  `json:"created_at"`
 	VaultTokenDeadAt     *time.Time `json:"vault_token_dead_at,omitempty"`
 	VaultTokenLeaseEnd   *time.Time `json:"vault_token_lease_end,omitempty"`
+	OpensKey             bool       `json:"opens_key,omitempty"`
 }
 
 // toRecord captures every field, including the ones the storage struct marks
@@ -191,6 +192,7 @@ func toRecord(s *storage.UserSession) sessionRecord {
 		IPAddress: s.IPAddress, RememberDevice: s.RememberDevice,
 		LastActivity: s.LastActivity, ExpiresAt: s.ExpiresAt, CreatedAt: s.CreatedAt,
 		VaultTokenDeadAt: s.VaultTokenDeadAt, VaultTokenLeaseEnd: s.VaultTokenLeaseEnd,
+		OpensKey: s.OpensKey,
 	}
 }
 
@@ -201,6 +203,7 @@ func (r *sessionRecord) toSession() *storage.UserSession {
 		IPAddress: r.IPAddress, RememberDevice: r.RememberDevice,
 		LastActivity: r.LastActivity, ExpiresAt: r.ExpiresAt, CreatedAt: r.CreatedAt,
 		VaultTokenDeadAt: r.VaultTokenDeadAt, VaultTokenLeaseEnd: r.VaultTokenLeaseEnd,
+		OpensKey: r.OpensKey,
 	}
 }
 

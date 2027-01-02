@@ -223,10 +223,7 @@ func (c *Client) Disconnect() {
 
 // Publish publishes an event to all connected relays
 func (c *Client) Publish(ctx context.Context, event *nostr.Event) error {
-	var lastErr error
-	successCount := 0
-
-	for _, url := range c.sharedRelays() {
+	return c.publishToAll(event, func(url string) error {
 		relay, err := c.publishRetrying(ctx, url, *event, 1)
 		if err != nil && relay != nil && c.authKey != "" && isAuthRequired(err) {
 			slog.Info("auth required, authenticating", "relay_host", url)
@@ -236,20 +233,30 @@ func (c *Client) Publish(ctx context.Context, event *nostr.Event) error {
 				err = relayaddr.Refused(relay.Publish(ctx, *event))
 			}
 		}
+		return err
+	})
+}
 
-		if err != nil {
-			slog.Warn("failed to publish to relay", "relay_host", url, "error", err)
-			lastErr = err
-			continue
-		}
-		successCount++
-		slog.Debug("published to relay", "relay_host", url, "event_id", event.ID)
+// publishToAll publishes to every shared relay at the same time, so that one that does
+// not answer holds up no other. It is done when all are, and fails if none took it.
+func (c *Client) publishToAll(event *nostr.Event, publish func(url string) error) error {
+	urls := c.sharedRelays()
+	errs := make([]error, len(urls))
+	var wg sync.WaitGroup
+	for i, url := range urls {
+		wg.Go(func() {
+			if errs[i] = publish(url); errs[i] != nil {
+				slog.Warn("failed to publish to relay", "relay_host", url, "error", errs[i])
+				return
+			}
+			slog.Debug("published to relay", "relay_host", url, "event_id", event.ID)
+		})
 	}
-
-	if successCount > 0 {
+	wg.Wait()
+	if slices.Contains(errs, nil) || len(errs) == 0 {
 		return nil
 	}
-	return lastErr
+	return errs[len(errs)-1]
 }
 
 // publishRetrying publishes an event to one of the shared relays, again after errors
@@ -298,23 +305,7 @@ func (c *Client) sharedRelays() []string {
 // The privateKey is needed to re-sign the event after adding the POW nonce tag,
 // and also for NIP-42 authentication (so event.pubkey matches authenticated identity).
 func (c *Client) PublishWithAdaptivePow(ctx context.Context, event *nostr.Event, privateKey string) error {
-	var lastErr error
-	successCount := 0
-
-	for _, url := range c.sharedRelays() {
-		if err := c.publishOne(ctx, url, *event, privateKey); err != nil {
-			slog.Warn("failed to publish to relay", "relay_host", url, "error", err)
-			lastErr = err
-			continue
-		}
-		successCount++
-		slog.Debug("published to relay", "relay_host", url, "event_id", event.ID)
-	}
-
-	if successCount > 0 {
-		return nil
-	}
-	return lastErr
+	return c.publishToAll(event, func(url string) error { return c.publishOne(ctx, url, *event, privateKey) })
 }
 
 // publishOne publishes to one relay, signing in and mining as it asks.
@@ -349,7 +340,7 @@ func (c *Client) publishOne(ctx context.Context, url string, event nostr.Event, 
 		Kind:      event.Kind,
 		Content:   event.Content,
 		CreatedAt: nostr.Timestamp(time.Now().Unix()),
-		Tags:      event.Tags,
+		Tags:      withoutNonce(event.Tags),
 		PubKey:    event.PubKey,
 	}
 	powCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
@@ -359,13 +350,18 @@ func (c *Client) publishOne(ctx context.Context, url string, event nostr.Event, 
 	if err != nil {
 		return fmt.Errorf("POW mining failed: %w", err)
 	}
-	// A new slice: the caller's event goes to the next relay unchanged.
-	unsignedEvent.Tags = append(slices.Clone(event.Tags), nonceTag)
+	unsignedEvent.Tags = append(unsignedEvent.Tags, nonceTag)
 	slog.Info("POW mined", "relay_host", url, "difficulty", difficulty, "duration", time.Since(start))
 	if err := unsignedEvent.Sign(privateKey); err != nil {
 		return fmt.Errorf("failed to sign POW event: %w", err)
 	}
 	return publish(unsignedEvent)
+}
+
+// withoutNonce returns a copy of an event's tags to mine from: the work of an earlier
+// try goes, or the event would carry two.
+func withoutNonce(tags nostr.Tags) nostr.Tags {
+	return slices.DeleteFunc(slices.Clone(tags), func(tag nostr.Tag) bool { return len(tag) > 0 && tag[0] == "nonce" })
 }
 
 // parsePowRequirement extracts the required POW difficulty from a relay error message.

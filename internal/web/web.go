@@ -1034,6 +1034,11 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 			h.jsonError(w, http.StatusUnauthorized, authguard.CodeUsedMessage)
 			return
 		}
+		if errors.Is(mfaErr, authguard.ErrCodeUnchecked) {
+			lt.Fail("mfa_unchecked")
+			h.jsonError(w, http.StatusServiceUnavailable, authguard.CodeUncheckedMessage)
+			return
+		}
 		if mfaErr != nil {
 			lt.Fail("mfa")
 			attempt.Fail(r.Context(), user, "mfa")

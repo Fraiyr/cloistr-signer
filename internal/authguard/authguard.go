@@ -132,10 +132,21 @@ var (
 	// Nobody guessed anything, and the person's app may still show it, so it does
 	// not count as a failed attempt.
 	ErrCodeUsed = errors.New("two-factor code used already")
+	// ErrCodeUnchecked: the database did not take the code as used. It is refused,
+	// but it says nothing against the person, so it does not count either.
+	ErrCodeUnchecked = errors.New("two-factor code could not be checked")
 )
 
-// CodeUsedMessage is what the person is told after ErrCodeUsed.
-const CodeUsedMessage = "This code was used already. Wait for the next one."
+// What the person is told after ErrCodeUsed and ErrCodeUnchecked.
+const (
+	CodeUsedMessage      = "This code was used already. Wait for the next one."
+	CodeUncheckedMessage = "The code cannot be checked right now. Try again in a moment."
+)
+
+// CodeCounts reports whether a refused code is a failed attempt: only a wrong one is.
+func CodeCounts(err error) bool {
+	return !errors.Is(err, ErrCodeUsed) && !errors.Is(err, ErrCodeUnchecked)
+}
 
 // CheckTOTP accepts a valid TOTP code once: whoever saw it typed cannot use it for
 // the rest of its time. Of two at once, on whichever replicas, one is accepted.
@@ -147,7 +158,7 @@ func (g *Guard) CheckTOTP(ctx context.Context, user *storage.User, code string) 
 	first, err := g.Store.UseMFAStep(ctx, user.ID, step)
 	if err != nil {
 		slog.Error("could not record a two-factor code as used; refusing it", "user_id", user.ID, "error", err)
-		return ErrCodeWrong
+		return ErrCodeUnchecked
 	}
 	if !first {
 		return ErrCodeUsed
@@ -171,7 +182,7 @@ func (g *Guard) CheckMFA(ctx context.Context, user *storage.User, code string) e
 	ok, err := g.Store.ConsumeBackupCode(ctx, user.ID, user.BackupCodes[idx])
 	if err != nil {
 		slog.Error("could not consume backup code; refusing it", "user_id", user.ID, "error", err)
-		return ErrCodeWrong
+		return ErrCodeUnchecked
 	}
 	if !ok {
 		return ErrCodeWrong

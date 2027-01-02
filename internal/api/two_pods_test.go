@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
 // whereKeys is the registry two replicas share; podKeys is one replica's end of it.
@@ -90,20 +91,37 @@ func TestSessionState_TheOtherPodKnowsAtOnce(t *testing.T) {
 	a.keyLoads.wait(t.Context(), exportUserID, 5*time.Second)
 }
 
-// Nobody holds the key and the sign-in is not new: the answer does not wait.
+// Nobody holds the key. A passkey sign-in opens none, and a password sign-in of a
+// minute ago is done opening: the answer does not wait.
 func TestSessionState_ALockedKeyIsSaidAtOnce(t *testing.T) {
-	f := newStayFixture(t)
-	resp, _ := f.loginWith(t, f.h, "", false)
-	b := f.replica(t, f.keyfileSealer(t))
-	if err := b.SetForwarding(testForwardSecret, podKeys{&whereKeys{at: map[string]string{}}, "b"}); err != nil {
-		t.Fatal(err)
-	}
-	b.stayNow = func() time.Time { return time.Now().Add(time.Minute) }
-	start := time.Now()
-	code, body := sessionState(t, b, resp.Token)
-	wantState(t, code, body, sessionStateKeyLocked)
-	if took := time.Since(start); took > time.Second {
-		t.Errorf("took %v", took)
+	for name, change := range map[string]func(*storage.UserSession, *Handler){
+		"passkey, just now": func(s *storage.UserSession, _ *Handler) { s.OpensKey = false },
+		"password, a minute ago": func(_ *storage.UserSession, b *Handler) {
+			b.stayNow = func() time.Time { return time.Now().Add(time.Minute) }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newStayFixture(t)
+			resp, _ := f.loginWith(t, f.h, "", false)
+			b := f.replica(t, f.keyfileSealer(t))
+			if err := b.SetForwarding(testForwardSecret, podKeys{&whereKeys{at: map[string]string{}}, "b"}); err != nil {
+				t.Fatal(err)
+			}
+			sess, err := f.store.GetUserSession(t.Context(), claimsOf(t, f.h, resp.Token).SessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			change(sess, b)
+			if err := f.store.CreateUserSession(t.Context(), sess); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			code, body := sessionState(t, b, resp.Token)
+			wantState(t, code, body, sessionStateKeyLocked)
+			if took := time.Since(start); took > time.Second {
+				t.Errorf("took %v", took)
+			}
+		})
 	}
 }
 

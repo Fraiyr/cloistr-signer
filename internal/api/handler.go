@@ -2434,9 +2434,9 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		// A valid TOTP code, or a backup code (consumed on use).
 		mfaErr := guard.CheckMFA(r.Context(), user, req.MFACode)
 		lt.Step("mfa")
-		if errors.Is(mfaErr, authguard.ErrCodeUsed) {
-			lt.Fail("mfa_used")
-			h.codeUsed(w)
+		if mfaErr != nil && !authguard.CodeCounts(mfaErr) {
+			lt.Fail("mfa_not_counted")
+			h.codeNotCounted(w, mfaErr)
 			return
 		}
 		if mfaErr != nil {
@@ -2515,6 +2515,7 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		UserID:     user.ID,
 		Token:      token[:16], // Store prefix for revocation check
 		VaultToken: "",         // Filled by populateVaultTokenAsync
+		OpensKey:   true,
 		UserAgent:  r.UserAgent(),
 		ExpiresAt:  expiresAt,
 		CreatedAt:  time.Now(),
@@ -3409,8 +3410,8 @@ func (h *Handler) handleMFAVerify(w http.ResponseWriter, r *http.Request) {
 	defer attempt.End(r.Context())
 
 	// Validate the code
-	if err := h.authGuard().CheckTOTP(r.Context(), user, req.Code); errors.Is(err, authguard.ErrCodeUsed) {
-		h.codeUsed(w)
+	if err := h.authGuard().CheckTOTP(r.Context(), user, req.Code); err != nil && !authguard.CodeCounts(err) {
+		h.codeNotCounted(w, err)
 		return
 	} else if err != nil {
 		attempt.Wrong()
@@ -3467,8 +3468,8 @@ func (h *Handler) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 	defer attempt.End(r.Context())
 
 	// Require current MFA code to disable
-	if err := h.authGuard().CheckTOTP(r.Context(), user, req.Code); errors.Is(err, authguard.ErrCodeUsed) {
-		h.codeUsed(w)
+	if err := h.authGuard().CheckTOTP(r.Context(), user, req.Code); err != nil && !authguard.CodeCounts(err) {
+		h.codeNotCounted(w, err)
 		return
 	} else if err != nil {
 		attempt.Wrong()

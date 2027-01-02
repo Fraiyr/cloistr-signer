@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/pquerna/otp/totp"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/authguard"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
 // A two-factor code signs in once. Of two sign-ins with it at the same moment one
@@ -80,5 +82,30 @@ func TestSettings_ATwoFactorCodeWorksOnce(t *testing.T) {
 	}
 	if got := f.disable(t, code, "203.0.113.9"); got != http.StatusUnauthorized {
 		t.Errorf("turned off with a used code: %d", got)
+	}
+}
+
+type noSteps struct{ storage.Storage }
+
+func (noSteps) UseMFAStep(context.Context, string, int64) (bool, error) {
+	return false, errors.New("database away")
+}
+
+// A right code that cannot be recorded as used is refused, but not held against the
+// person.
+func TestLogin_ACodeThatCannotBeCheckedIsNotCounted(t *testing.T) {
+	f := newExportFixture(t, nil)
+	secret := f.enableMFA(t)
+	code, err := totp.GenerateCode(secret, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.h.storage = noSteps{f.h.storage}
+	rr := f.login(t, exportUsername, exportPassword, code, "")
+	if rr.Code != http.StatusServiceUnavailable || strings.Contains(rr.Body.String(), `"token":"`) {
+		t.Errorf("answered %d %s, want 503", rr.Code, rr.Body)
+	}
+	if n := f.failedAttempts(t); n != 0 {
+		t.Errorf("%d failed attempts were counted", n)
 	}
 }
