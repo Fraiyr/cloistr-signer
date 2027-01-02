@@ -66,7 +66,7 @@ For quick start and essential info, see [CLAUDE.md](../CLAUDE.md).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ADMIN_PUBKEYS` | - | Comma-separated admin pubkeys |
+| `ADMIN_PUBKEYS` | - | Comma-separated admin pubkeys. Every replica runs each DM command, and a start repeats those of the last hour: use with one replica only |
 | `REQUIRE_APPROVAL` | `true` | Require approval for new connections |
 | `AUTHORIZATION_TIMEOUT` | `60s` | Request timeout |
 | `NOTIFY_ADMINS` | `true` | DM admins on pending requests |

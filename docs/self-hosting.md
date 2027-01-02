@@ -259,7 +259,7 @@ See [stay-signed-in.md](stay-signed-in.md) for what each sealer does and its tru
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SERVER_ADDRESS` | `:7777` | HTTP listen address |
-| `ADMIN_PUBKEYS` | - | Comma-separated admin npubs/hex pubkeys |
+| `ADMIN_PUBKEYS` | - | Comma-separated admin npubs/hex pubkeys. Every replica runs each DM command, and a start repeats those of the last hour: use with one replica only |
 
 ### Relay Configuration
 

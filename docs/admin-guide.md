@@ -76,7 +76,7 @@ See the Atlas role at `~/Atlas/roles/kube/cloistr-signer/` for Kubernetes deploy
 | `DATABASE_URL` | PostgreSQL connection string | (none) |
 | `ENCRYPTION_KEY` | 32-byte hex key for AES-256-GCM | (none) |
 | **Auth** | | |
-| `ADMIN_PUBKEYS` | Comma-separated admin pubkeys | (none) |
+| `ADMIN_PUBKEYS` | Comma-separated admin pubkeys. Every replica runs each DM command, and a start repeats those of the last hour: use with one replica only | (none) |
 | `REQUIRE_APPROVAL` | Require manual approval | `false` |
 | `AUTHORIZATION_TIMEOUT` | Timeout in seconds | `60` |
 | `NOTIFY_ADMINS` | DM admins for pending requests | `true` |
@@ -235,7 +235,9 @@ Log levels: `DEBUG`, `INFO`, `WARN`, `ERROR`
 
 ### Admin DM Commands
 
-Admins (configured via `ADMIN_PUBKEYS`) can manage the signer via encrypted Nostr DMs:
+Admins (configured via `ADMIN_PUBKEYS`) can manage the signer via encrypted Nostr DMs.
+
+Every replica runs each DM command, and a start repeats those of the last hour. With two replicas, one `create_key` creates two keys. Use this with one replica only.
 
 | Command | Description |
 |---------|-------------|
