@@ -22,9 +22,13 @@ const okFalse = "msg: " // how go-nostr begins the error for an OK false
 
 // Refused makes the error of a publish or a sign-in to a relay fit for logs and
 // for passing on. Every such error goes through it. Other errors stay as they are.
+// "duplicate" is no error: the relay has the event.
 func Refused(err error) error {
 	if err == nil || !strings.HasPrefix(err.Error(), okFalse) {
 		return err
+	}
+	if strings.HasPrefix(strings.ToLower(err.Error()), okFalse+"duplicate:") {
+		return nil
 	}
 	return &refusal{text: err.Error()}
 }
@@ -37,6 +41,17 @@ func Text(err error) string {
 		return r.text
 	}
 	return err.Error()
+}
+
+// ForGood reports whether a relay refused an event in a way that trying again does
+// not change.
+func ForGood(err error) bool {
+	var r *refusal
+	if !errors.As(err, &r) {
+		return false
+	}
+	text := strings.ToLower(strings.TrimPrefix(r.text, okFalse))
+	return strings.HasPrefix(text, "blocked:") || strings.HasPrefix(text, "invalid:")
 }
 
 // notices replaces go-nostr's default, which logs a NOTICE whole.

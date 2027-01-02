@@ -534,28 +534,11 @@ func isRateLimited(err error) bool {
 		strings.Contains(errStr, "rate-limited:")
 }
 
-// isRetryableError checks if an error should trigger a retry
-// This is more permissive than isRateLimited - we retry on any error
-// that isn't definitively non-retryable (invalid, duplicate, blocked)
+// isRetryableError reports whether publishing again may help. It may for everything
+// that is not refused for good: rate limits, proof of work, lost connections, unknown
+// reasons.
 func isRetryableError(err error) bool {
-	if err == nil {
-		return false
-	}
-	errStr := strings.ToLower(relayaddr.Text(err))
-
-	// NIP-01 non-retryable prefixes
-	if strings.HasPrefix(errStr, "invalid:") ||
-		strings.HasPrefix(errStr, "duplicate:") ||
-		strings.HasPrefix(errStr, "blocked:") {
-		return false
-	}
-
-	// Everything else is potentially retryable:
-	// - rate-limited: (yes, retry with backoff)
-	// - pow: (yes, retry with POW)
-	// - error: (maybe transient, retry)
-	// - anything else (unknown, assume retry might help)
-	return true
+	return err != nil && !relayaddr.ForGood(err)
 }
 
 // Subscribe creates a subscription on all connected relays
