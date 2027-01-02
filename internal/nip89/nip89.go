@@ -119,7 +119,7 @@ func (p *Publisher) PublishHandler(ctx context.Context, info *AppHandlerInfo) er
 			}
 			defer relay.Close()
 
-			if err := relay.Publish(ctx, *event); err != nil {
+			if err := relayaddr.Refused(relay.Publish(ctx, *event)); err != nil {
 				slog.Warn("failed to publish NIP-89 event", "relay_host", url, "error", err)
 				return
 			}

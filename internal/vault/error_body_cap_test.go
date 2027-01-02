@@ -14,7 +14,7 @@ func TestVaultErrorBodyIsCapped(t *testing.T) {
 	huge := strings.Repeat("x", 1<<20)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(huge))
+		_, _ = w.Write([]byte(`{"errors":["` + huge + `"]}`))
 	}))
 	defer server.Close()
 	client, _ := NewClient(&Config{Address: server.URL, Token: "t"})
@@ -40,8 +40,26 @@ func TestVaultErrorBodyIsCapped(t *testing.T) {
 			t.Errorf("%s: want error on 500", name)
 			continue
 		}
-		if n := len(err.Error()); n > maxVaultErrorBody+64 {
-			t.Errorf("%s: error message is %d bytes, want at most ~%d", name, n, maxVaultErrorBody)
+		if n := len(err.Error()); n > 200+64 {
+			t.Errorf("%s: error message is %d bytes, want at most ~%d", name, n, 200)
+		}
+	}
+}
+
+func TestFirstErrorLine(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"errors":["permission denied"]}`:                                     "permission denied",
+		`{"errors":["1 error occurred:\n\t* permission denied\n\n"]}`:          "permission denied",
+		`{"errors":["no handler for route \"auth/userpass/users/alice\". x"]}`: "no handler for route [...]. x",
+		`{"errors":["cannot find 'alice' or 'bob' here"]}`:                     "cannot find [...] here",
+		`{"errors":["can't find it"]}`:                                         "can't find it",
+		`{"errors":["cut off at \"alice"]}`:                                    "cut off at [...]",
+		`{"errors":["first","second alice"]}`:                                  "first",
+		`{"errors":[]}`:                                                        "no error text",
+		`<html>alice</html>`:                                                   "no error text",
+	} {
+		if got := firstErrorLine([]byte(in)); got != want {
+			t.Errorf("%s gives %q, want %q", in, got, want)
 		}
 	}
 }

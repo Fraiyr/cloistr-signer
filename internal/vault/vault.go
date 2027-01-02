@@ -14,11 +14,14 @@ import (
 	"net/http/httptrace"
 	"net/textproto"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
 
 // Client is a HashiCorp Vault client for key storage
@@ -527,16 +530,41 @@ func (c *Client) TransitDecrypt(ctx context.Context, keyName, ciphertext string)
 
 // maxVaultErrorBody caps how much of a non-2xx Vault response is read into an
 // error message, so an oversized body is neither held in memory nor logged.
-const maxVaultErrorBody = 200
+const maxVaultErrorBody = 4096
 
 // maxVaultErrorDrain bounds how much of an error body beyond the kept part is
 // read and discarded so the connection stays reusable.
 const maxVaultErrorDrain = 64 << 10
 
 // answerError is the error for a response that is not a success: what was asked,
-// the status, and the beginning of the answer. Callers match on "status NNN".
+// the status, and the first line of the error. Callers match on "status NNN".
 func answerError(what string, resp *http.Response) error {
-	return fmt.Errorf("%s (status %d): %s", what, resp.StatusCode, readVaultErrorBody(resp.Body))
+	return fmt.Errorf("%s (status %d): %s", what, resp.StatusCode, firstErrorLine(readVaultErrorBody(resp.Body)))
+}
+
+// quoted matches from the first quotation mark to the last one, or to the end when
+// it is not closed. An apostrophe inside a word is not a quotation mark.
+var quoted = regexp.MustCompile("[\"`].*[\"`]|[\"`].*|(^|\\W)'.*'|(^|\\W)'.*")
+
+// firstErrorLine returns the first line of a Vault answer that says something,
+// without quoted values (Vault quotes paths and names), at most 200 bytes.
+func firstErrorLine(body []byte) string {
+	var answer struct {
+		Errors []string `json:"errors"`
+	}
+	if json.Unmarshal(body, &answer) != nil {
+		return "no error text"
+	}
+	for _, e := range answer.Errors {
+		for line := range strings.Lines(e) {
+			line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "* "))
+			if line == "" || strings.HasSuffix(line, "occurred:") { // "1 error occurred:"
+				continue
+			}
+			return shorten.To(quoted.ReplaceAllString(line, "$1$2[...]"), 200)
+		}
+	}
+	return "no error text"
 }
 
 // readVaultErrorBody reads at most maxVaultErrorBody bytes of an error body.

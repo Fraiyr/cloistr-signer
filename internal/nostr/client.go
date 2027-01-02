@@ -14,6 +14,7 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip13"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/relayaddr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
@@ -136,7 +137,7 @@ func (c *Client) authenticateRelayWithKey(ctx context.Context, relay *nostr.Rela
 	authCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	err := relay.Auth(authCtx, func(event *nostr.Event) error {
+	err := relayaddr.Refused(relay.Auth(authCtx, func(event *nostr.Event) error {
 		pubkey, err := nostr.GetPublicKey(privateKey)
 		if err != nil {
 			return err
@@ -151,7 +152,7 @@ func (c *Client) authenticateRelayWithKey(ctx context.Context, relay *nostr.Rela
 			}
 		}
 		return event.Sign(privateKey)
-	})
+	}))
 	if err != nil {
 		return err
 	}
@@ -181,7 +182,7 @@ func (c *Client) Publish(ctx context.Context, event *nostr.Event) error {
 	successCount := 0
 
 	for url, relay := range c.relays {
-		err := relay.Publish(ctx, *event)
+		err := relayaddr.Refused(relay.Publish(ctx, *event))
 		if err != nil {
 			// Check if auth is required
 			if c.authKey != "" && isAuthRequired(err) {
@@ -190,7 +191,7 @@ func (c *Client) Publish(ctx context.Context, event *nostr.Event) error {
 					slog.Warn("auth failed", "relay_host", url, "error", authErr)
 				} else {
 					// Retry publish after auth
-					err = relay.Publish(ctx, *event)
+					err = relayaddr.Refused(relay.Publish(ctx, *event))
 				}
 			}
 		}
@@ -216,7 +217,7 @@ func publishWithRateLimitRetry(ctx context.Context, relay *nostr.Relay, event no
 	backoff := 1 * time.Second
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		err = relay.Publish(ctx, event)
+		err = relayaddr.Refused(relay.Publish(ctx, event))
 		if err == nil {
 			return nil
 		}
@@ -270,7 +271,7 @@ func (c *Client) PublishWithAdaptivePow(ctx context.Context, event *nostr.Event,
 
 		// Check if POW is required
 		if err != nil {
-			difficulty := parsePowRequirement(err.Error())
+			difficulty := parsePowRequirement(relayaddr.Text(err))
 			if difficulty > 0 && privateKey != "" {
 				slog.Info("relay requires POW, mining...", "relay_host", url, "difficulty", difficulty)
 
@@ -403,7 +404,7 @@ func (c *Client) PublishToRelay(ctx context.Context, relayURL string, event *nos
 		defer relay.Close()
 	}
 
-	err := relay.Publish(ctx, *event)
+	err := relayaddr.Refused(relay.Publish(ctx, *event))
 
 	// Guard the race where a cached connection passed the IsConnected() check
 	// but died before/during the write: retry once on a fresh dial. Without this
@@ -414,7 +415,7 @@ func (c *Client) PublishToRelay(ctx context.Context, relayURL string, event *nos
 			defer redial.Close()
 			relay = redial
 			fresh = true
-			err = relay.Publish(ctx, *event)
+			err = relayaddr.Refused(relay.Publish(ctx, *event))
 		}
 	}
 
@@ -426,7 +427,7 @@ func (c *Client) PublishToRelay(ctx context.Context, relayURL string, event *nos
 				slog.Warn("auth failed for target relay", "relay_host", relayURL, "error", authErr)
 			} else {
 				// Retry publish after auth
-				err = relay.Publish(ctx, *event)
+				err = relayaddr.Refused(relay.Publish(ctx, *event))
 			}
 		}
 	}
@@ -446,7 +447,7 @@ func isConnectionClosed(err error) bool {
 	if err == nil {
 		return false
 	}
-	errStr := strings.ToLower(err.Error())
+	errStr := strings.ToLower(relayaddr.Text(err))
 	return strings.Contains(errStr, "connection closed") ||
 		strings.Contains(errStr, "use of closed") ||
 		strings.Contains(errStr, "broken pipe") ||
@@ -458,7 +459,7 @@ func isAuthRequired(err error) bool {
 	if err == nil {
 		return false
 	}
-	errStr := strings.ToLower(err.Error())
+	errStr := strings.ToLower(relayaddr.Text(err))
 	return strings.Contains(errStr, "auth-required") ||
 		strings.Contains(errStr, "authentication required")
 }
@@ -468,7 +469,7 @@ func isRestricted(err error) bool {
 	if err == nil {
 		return false
 	}
-	errStr := strings.ToLower(err.Error())
+	errStr := strings.ToLower(relayaddr.Text(err))
 	return strings.Contains(errStr, "restricted") ||
 		strings.Contains(errStr, "only publish events as your authenticated")
 }
@@ -479,7 +480,7 @@ func isRateLimited(err error) bool {
 	if err == nil {
 		return false
 	}
-	errStr := strings.ToLower(err.Error())
+	errStr := strings.ToLower(relayaddr.Text(err))
 	// NIP-01 defines standard prefixes for OK messages
 	// go-nostr may prefix with "msg: " so we check for both prefix and contains
 	return strings.HasPrefix(errStr, "rate-limited:") ||
@@ -494,7 +495,7 @@ func isRetryableError(err error) bool {
 	if err == nil {
 		return false
 	}
-	errStr := strings.ToLower(err.Error())
+	errStr := strings.ToLower(relayaddr.Text(err))
 
 	// NIP-01 non-retryable prefixes
 	if strings.HasPrefix(errStr, "invalid:") ||

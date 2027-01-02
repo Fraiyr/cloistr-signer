@@ -497,7 +497,7 @@ func (conn *UpstreamConnection) SendRequest(ctx context.Context, method string, 
 	}()
 
 	// Publish the request
-	if err := conn.relay.Publish(ctx, event); err != nil {
+	if err := relayaddr.Refused(conn.relay.Publish(ctx, event)); err != nil {
 		return nil, fmt.Errorf("failed to publish request: %w", err)
 	}
 

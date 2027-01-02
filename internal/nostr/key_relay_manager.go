@@ -12,6 +12,7 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip13"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/relayaddr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
@@ -229,7 +230,7 @@ func (c *KeyRelayClient) authenticateRelay(ctx context.Context, relay *nostr.Rel
 	authCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	return relay.Auth(authCtx, func(event *nostr.Event) error {
+	return relayaddr.Refused(relay.Auth(authCtx, func(event *nostr.Event) error {
 		event.PubKey = c.pubkey
 		// Replace the relay tag with the public URL
 		// go-nostr sets this to relay.URL (internal), but we need the public URL
@@ -240,7 +241,7 @@ func (c *KeyRelayClient) authenticateRelay(ctx context.Context, relay *nostr.Rel
 			}
 		}
 		return event.Sign(c.privateKey)
-	})
+	}))
 }
 
 // PublishToRelay publishes an event to a specific relay with rate-limit retry
@@ -273,7 +274,7 @@ func isConnectionError(err error) bool {
 	if err == nil {
 		return false
 	}
-	errStr := strings.ToLower(err.Error())
+	errStr := strings.ToLower(relayaddr.Text(err))
 	return strings.Contains(errStr, "connection closed") ||
 		strings.Contains(errStr, "broken pipe") ||
 		strings.Contains(errStr, "connection reset") ||
@@ -290,7 +291,7 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		publishStart := time.Now()
-		err = currentRelay.Publish(ctx, *event)
+		err = relayaddr.Refused(currentRelay.Publish(ctx, *event))
 		if err == nil {
 			if attempt > 0 {
 				slog.Info("publish succeeded after retry",
@@ -339,7 +340,7 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 		if isAuthRequired(err) || isRestricted(err) {
 			slog.Debug("auth required, authenticating", "relay_host", url)
 			if authErr := c.authenticateRelay(ctx, relay); authErr == nil {
-				err = relay.Publish(ctx, *event)
+				err = relayaddr.Refused(relay.Publish(ctx, *event))
 				if err == nil {
 					return nil
 				}
@@ -347,14 +348,14 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 		}
 
 		// Handle POW required
-		difficulty := parsePowRequirement(err.Error())
+		difficulty := parsePowRequirement(relayaddr.Text(err))
 		if difficulty > 0 {
 			slog.Info("relay requires POW, mining...", "relay_host", url, "difficulty", difficulty)
 			powEvent, powErr := c.mineAndSignPow(ctx, event, difficulty)
 			if powErr != nil {
 				return powErr
 			}
-			err = relay.Publish(ctx, *powEvent)
+			err = relayaddr.Refused(relay.Publish(ctx, *powEvent))
 			if err == nil {
 				return nil
 			}
@@ -362,7 +363,7 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 			// POW event might still need auth
 			if isAuthRequired(err) || isRestricted(err) {
 				if authErr := c.authenticateRelay(ctx, relay); authErr == nil {
-					err = relay.Publish(ctx, *powEvent)
+					err = relayaddr.Refused(relay.Publish(ctx, *powEvent))
 					if err == nil {
 						return nil
 					}

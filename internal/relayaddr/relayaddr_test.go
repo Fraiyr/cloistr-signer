@@ -1,14 +1,18 @@
 package relayaddr
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"testing"
+
+	"github.com/nbd-wtf/go-nostr"
 )
 
 const noProxy = ".svc.cluster.local,.cluster.local,localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,cloistr-relay,vault.aegis-hq.xyz,discover.cloistr.xyz"
@@ -108,17 +112,45 @@ func TestUse(t *testing.T) {
 }
 
 // Our own relays connect as configured; any other relay gets the guarded client.
+// What a relay says in a NOTICE is not logged whole for either.
 func TestRelayOptions(t *testing.T) {
 	defer Use(nil)
+	guarded := func(url string) bool {
+		t.Helper()
+		options, notice, client := RelayOptions(url), false, false
+		for _, o := range options {
+			switch o.(type) {
+			case nostr.WithNoticeHandler:
+				notice = true
+			default:
+				client = true
+			}
+		}
+		if !notice {
+			t.Errorf("%s: notices are logged whole", url)
+		}
+		return client
+	}
 	Use(nil)
-	if RelayOptions("wss://relay.damus.io") != nil || HTTPClient() != http.DefaultClient {
+	if guarded("wss://relay.damus.io") || HTTPClient() != http.DefaultClient {
 		t.Error("options without a policy")
 	}
 	Use(prodPolicy())
-	if RelayOptions("ws://cloistr-relay") != nil {
+	if guarded("ws://cloistr-relay") {
 		t.Error("our own relay got the guarded client")
 	}
-	if len(RelayOptions("wss://relay.damus.io")) != 1 || HTTPClient() == http.DefaultClient {
+	if !guarded("wss://relay.damus.io") || HTTPClient() == http.DefaultClient {
 		t.Error("an outside relay did not get the guarded client")
+	}
+}
+
+func TestNotices(t *testing.T) {
+	var log bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(old)
+	notices("wss://r.example").(nostr.WithNoticeHandler)("blocked: alice may not read")
+	if s := log.String(); !strings.Contains(s, "reason=blocked") || strings.Contains(s, "alice") {
+		t.Errorf("logged %q", s)
 	}
 }
