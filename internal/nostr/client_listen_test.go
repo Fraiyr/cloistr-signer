@@ -212,6 +212,7 @@ func TestClient_SaysWhatIsConnected(t *testing.T) {
 		}
 	}
 	within(t, time.Second, "one connection", shown(1))
+	within(t, time.Second, "the relay has it too", func() bool { return r.Conns() == 1 }) // or the cut misses it
 	r.Down(true)
 	within(t, 2*time.Second, "no connection", shown(0))
 	if !c.Reached() {

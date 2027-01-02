@@ -35,6 +35,11 @@ func TestHandleReady_ARelayOutageKeepsThePod(t *testing.T) {
 	if waitsForRelay() {
 		t.Error("still waiting for a relay that is connected")
 	}
+	for end := time.Now().Add(2 * time.Second); r.Conns() == 0; time.Sleep(time.Millisecond) { // or the cut misses it
+		if time.Now().After(end) {
+			t.Fatal("the relay does not have the connection")
+		}
+	}
 	r.Down(true)
 	for end := time.Now().Add(2 * time.Second); len(c.GetConnectedRelays()) > 0; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(end) {

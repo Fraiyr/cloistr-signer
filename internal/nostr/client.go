@@ -144,9 +144,11 @@ func (c *Client) connected() []string {
 	return urls
 }
 
+// countConnections brings the metric up to date. It takes the full lock, so that an
+// older count cannot overwrite a newer one.
 func (c *Client) countConnections() {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	metrics.SetRelayConnections(len(c.connected()))
 }
 
@@ -674,6 +676,9 @@ func (c *Client) liveRelay(ctx context.Context, url string) (*nostr.Relay, error
 	}
 	if old != nil && old.IsConnected() {
 		return old, nil
+	}
+	if old != nil {
+		c.countConnections() // whoever finds it dead first says so
 	}
 
 	// Not under mu: answers go out over the other relays meanwhile.
